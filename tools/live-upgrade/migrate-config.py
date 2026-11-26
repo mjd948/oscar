@@ -6,6 +6,7 @@ Used for 3.5 -> 3.11 (2026-11-17) and for the 3.12 -> 4.0 clean start (2026-11-2
     python3 -I migrate-config.py --live 3.5/config.json --fresh 3.11/config.json --out new.json \
         [--video-retention-days 7|ornl] [--ocr-alarms-only|--ocr-all-occupancies] \
         [--rpm-host OLD=NEW ...] [--camera-host OLD=NEW ...] [--carry-users]
+    python3 -I migrate-config.py --patch current/config.json --out new.json
 
 Only lanes and the OSCAR service's site settings are taken from the 3.5 file. Everything else in
 the fresh 3.11 file (database, journal, bucket, MQTT, security modules) is kept as 3.11 wrote it:
@@ -27,6 +28,15 @@ account whose role the fresh release lacks is refused.
 --rpm-host / --camera-host rewrite endpoints (a rehearsal points the RPMs at local simulators
 instead of the site simulator the live node is attached to). The script prints a report and exits
 non-zero on anything it cannot carry over safely.
+
+Phone detectors (OSCAR-MIKE): the output always gets what phone lanes need, which ORNL's release
+config lacks. Each is added only if missing, so a config that has it is unchanged:
+  * "mobile" in the bucket service's initialBuckets (the phones' upload bucket);
+  * the role "mobile-ingest" (create and get on the mobile bucket only) in the Users realm. It is
+    added before --carry-users checks roles, so phone accounts carry over.
+The archive lists are left as the release wrote them (4.0 already archives "location").
+--patch applies just these to a node that already runs the release (its lanes, users and
+everything else are kept), instead of migrating an older file.
 """
 import argparse
 import copy
@@ -48,6 +58,17 @@ OCR_KEYS = ["objClass", "enabled", "alarmsOnly", "modelDir", "readContainerIds",
             "ignoreTopFraction", "ignoreBottomFraction"]
 SERVICE_KEYS = ["nodeId", "webIdApiRoot", "statsFrequencyMinutes"]
 REALM = "org.sensorhub.impl.security.BasicSecurityRealmConfig"
+
+BUCKET_SERVICE = "com.botts.impl.service.bucket.BucketServiceConfig"
+PHONE_BUCKET = "mobile"
+PHONE_ROLE = {
+    "objClass": f"{REALM}$RoleConfig",
+    "id": "mobile-ingest",
+    "name": "Mobile Ingest (Phone Upload)",
+    "description": "OSCAR-MIKE phones: post live readings and alarm events to the mobile bucket, nothing else",
+    "allow": [f"bucketservice[*]/create/{PHONE_BUCKET}", f"bucketservice[*]/get/{PHONE_BUCKET}"],
+    "deny": [],
+}
 
 
 class MigrationError(Exception):
@@ -127,6 +148,28 @@ def carry_users(live, out, notes):
     notes.append("Users: carried " + ", ".join(u.get("id", "?") for u in new["users"]) + " (passwords unchanged)")
 
 
+def ensure_phone_support(modules, notes):
+    """Adds the phone upload bucket and the phone role where missing."""
+    buckets = [m for m in modules if m.get("objClass") == BUCKET_SERVICE]
+    if not buckets:
+        notes.append(f"phones: no bucket service; add {PHONE_BUCKET!r} to its initialBuckets by hand")
+    for module in buckets:
+        initial = module.setdefault("initialBuckets", [])
+        if PHONE_BUCKET not in initial:
+            initial.append(PHONE_BUCKET)
+            notes.append(f"phones: bucket {PHONE_BUCKET!r} added to {module.get('name', 'bucket service')}")
+
+    realms = [m for m in modules if m.get("objClass") == REALM]
+    if not realms:
+        notes.append(f"phones: no Users realm; role {PHONE_ROLE['id']!r} not added")
+    for realm in realms:
+        roles = realm.setdefault("roles", [])
+        if not any(r.get("id") == PHONE_ROLE["id"] for r in roles):
+            roles.append(copy.deepcopy(PHONE_ROLE))
+            notes.append(f"phones: role {PHONE_ROLE['id']!r} added to {realm.get('name', 'Users')}")
+    return modules
+
+
 def migrate(live, fresh, args):
     rpm_hosts = parse_map(args.rpm_host)
     camera_hosts = parse_map(args.camera_host)
@@ -157,6 +200,8 @@ def migrate(live, fresh, args):
     else:
         notes.append("OSCAR service: video retention left at ORNL's 3.11 default")
 
+    # the phone role first, so accounts that hold it are not refused below
+    ensure_phone_support(out, notes)
     if args.carry_users:
         carry_users(live, out, notes)
 
@@ -168,10 +213,23 @@ def migrate(live, fresh, args):
     return out, notes, lanes
 
 
+def patch(current):
+    """A node already on the release: only the phone additions, everything else as it is."""
+    notes = []
+    if not isinstance(current, list):
+        raise MigrationError("expected a config.json module list")
+    out = ensure_phone_support(copy.deepcopy(current), notes)
+    if not notes:
+        notes.append("phones: nothing to add")
+    return out, notes
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--live", required=True, help="3.5 config.json")
-    ap.add_argument("--fresh", required=True, help="config.json written by a fresh 3.11 init")
+    ap.add_argument("--live", help="3.5 config.json")
+    ap.add_argument("--fresh", help="config.json written by a fresh 3.11 init")
+    ap.add_argument("--patch", metavar="CONFIG",
+                    help="a running node's config.json to give the phone additions only (instead of --live/--fresh)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--video-retention-days", default="7",
                     help="days before clips are decimated, or 'ornl' to keep the 3.11 default (default 7, as on 3.5)")
@@ -185,17 +243,26 @@ def main(argv=None):
     ap.add_argument("--carry-users", action="store_true",
                     help="replace the fresh accounts with the old node's (passwords unchanged)")
     args = ap.parse_args(argv)
+    if args.patch and (args.live or args.fresh):
+        ap.error("--patch replaces --live/--fresh")
+    if not args.patch and not (args.live and args.fresh):
+        ap.error("--live and --fresh are required (or --patch)")
 
     try:
-        live = json.load(open(args.live))
-        fresh = json.load(open(args.fresh))
-        out, notes, lanes = migrate(live, fresh, args)
+        if args.patch:
+            out, notes = patch(json.load(open(args.patch)))
+            lanes = None
+        else:
+            live = json.load(open(args.live))
+            fresh = json.load(open(args.fresh))
+            out, notes, lanes = migrate(live, fresh, args)
     except (MigrationError, OSError, ValueError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
     with open(args.out, "w") as f:
         json.dump(out, f, indent=2)
-    print(f"{len(lanes)} lanes carried over: " + ", ".join(f"{l['name']} ({l['uniqueID']})" for l in lanes))
+    if lanes is not None:
+        print(f"{len(lanes)} lanes carried over: " + ", ".join(f"{l['name']} ({l['uniqueID']})" for l in lanes))
     for note in notes:
         print("  " + note)
     return 0
