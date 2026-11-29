@@ -734,3 +734,36 @@ cd /opt/oscar/oscar-3.11.15-mjd948.1 && bash oscar.sh start
 ```
 Then point the usb-backup / sandbox agent units back at the 3.11.15 dir. Never start the 3.11.15 dir
 without the restore: it reports healthy but records nothing.
+
+## Fresh start on 4.0.0 (ORNL clean-start release): live deployment (2026-11-29)
+ORNL 4.0.0 refuses in-place upgrades from 3.x (`oscar-setup.sh`: "Pre-4.0 pilot installations must
+perform a fresh OSCAR 4.0.0 install"), and `init` refuses while old `oscar_*` volumes exist. This is a
+test server, so the user chose a completely fresh start with no old data kept, re-applying lanes and users.
+
+- **Code:** parent `e214699` merges v4.0.0 (`.gitignore` conflict: kept both sides). Submodules merge
+  cleanly: osh-core `917926e40`, modules `52edb9ca`, viewer `f032aea` (still carries
+  `fix/rs350-summary-card-counts`, rebased onto ORNL 4.0 main as `adce6f8`). Tooling `4468738`.
+- **Tests:** viewer 363/363 + build; gradle on JDK 25 (`openjdk-25-jdk-headless` installed on the host):
+  the allowlisted root-only DuckDB/Parquet failures, plus `readSessionPoolReusesHealthyConnections…`
+  (new in 4.0, passes alone, same knock-on as `backgroundOperationDoesNotConsume…`).
+  `FileTestH264.testStreamProcessingDecodeVideo` needs an X11 display (headless host), not in the runbook set.
+- **Saved first:** `/opt/oscar/carryover-4.0/` (root-only): old `config.json`, `.moduledata` tar, `.env`,
+  `secrets/`, `tls/`, and the merged config.
+- **Cutover (12:48:32 to 12:49:35 UTC, about 1 min down):**
+  1. `.env` = 4.0 `.env.example` + `OSCAR_HOSTNAME=oscar-3-3-6.anthracitered.com`, `-Xmx4g`,
+     `OSCAR_GUI_UPDATE=disabled`; old `tls/` copied (same certificate); images pre-built while 3.12.2 served.
+  2. `oscar.sh stop` + `compose down` in 3.12.2, `docker volume rm oscar_oscar_state oscar_postgres_data`,
+     old archive moved to `/opt/oscar/oscar-storage/archive.3x-old`.
+  3. `OSCAR_SETUP_ADMIN_PASSWORD=<old admin pw> bash oscar.sh init --non-interactive --hostname
+     oscar-3-3-6.anthracitered.com --timezone UTC`. It also repointed the sandbox and USB-backup systemd units.
+  4. `migrate-config.py --live old --fresh <4.0 config> --carry-users --video-retention-days ornl
+     --ocr-all-occupancies`, then stop, copy in as uid 10001 / 0600 (the fresh init config was kept as
+     `config.json.fresh-init` in the volume), and start.
+- **Checks:** healthz 200; admin signs in with the unchanged password; 4 lanes + Patrol 1 reload across
+  `oscar restart`; `check-gateway-routes.sh` 29/29; `acceptance.mjs`: 4 portal lanes have RPM, camera and
+  live video. The only failures are Patrol 1 (site sim 10.235.20.94:10110 closed, silent since 2026-11-25;
+  the lane keeps retrying).
+- **Note:** each start adds a version of `urn:ornl:oscar:system:default`, so `/systems` lists it once per
+  start (same id). This is cosmetic.
+- **Rollback:** none to 3.x data (wiped on purpose). If 4.0 had failed: remove the 4.0 volumes, then
+  `oscar.sh init` in a fresh copy of the 3.12.2 release with the saved config.

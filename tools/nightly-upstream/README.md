@@ -53,7 +53,7 @@ working.
 
 | Fork-first branch | Repo | What it does | Upstream |
 |---|---|---|---|
-| `fix/rs350-summary-card-counts` | oscar-viewer | RS-350 gamma/neutron counts on the mobile summary card | not yet offered |
+| `fix/rs350-summary-card-counts` | oscar-viewer | RS-350 gamma/neutron counts on the mobile summary card (rebased on ORNL 4.0 main 2026-11-29) | not yet offered |
 
 Also carried, test-only: `SharedReceiveDataTest.java` (modules, D5 EOF handling), and the
 mobile-lane case in `DashboardLaneHealth.cy.tsx` (viewer).
