@@ -10,9 +10,11 @@ what the OSCAR-MIKE app sends:
   * POST .../event when each alarm ends: the alarm summary as the multipart field "event" and,
     for a spectroscopic detector, the alarm's N42 as the file "foreground" (<eventId>.n42). In
     pager mode (an STE or Polimaster counter) no file is sent.
-It signs in with Basic on the first request, then reuses the OSCAR_SESSION cookie the node sets
-(every Basic request opens a new session there); a 401 on the cookie signs in again. Readings
-that could not be sent are kept and sent in order later, as the phone does after an outage.
+It sends Basic credentials until the node sets an OSCAR_SESSION cookie, then reuses the cookie; a
+401 on the cookie goes back to Basic. On 4.0 a Basic request whose credentials were verified in the
+last 30 s is answered from the node's credentials cache without a new session, so the cookie can
+take up to 30 s to arrive (on 3.11 every Basic request set one). Readings that could not be sent
+are kept and sent in order later, as the phone does after an outage.
 
 The run repeats a timeline of --cycle seconds: walking with fixes, an alarm from --alarm-at for
 --alarm-for seconds, then a GPS gap from --fix-gap-at for --fix-gap-for seconds in which counts
@@ -136,7 +138,7 @@ class Walker:
 
 
 class NodeClient:
-    """The phone's side of the node: Basic once, then the session cookie; 401 on the cookie signs in again."""
+    """The phone's side of the node: Basic until a session cookie arrives, then the cookie; 401 on it goes back to Basic."""
 
     def __init__(self, base_url, lane, user, password, ssl_context=None, timeout_s=15.0):
         base = base_url.rstrip("/")
@@ -423,7 +425,7 @@ def main(argv=None):
         t = time.time()
         sim.step(t)
         time.sleep(max(0.0, 1.0 - (time.time() - t)))
-    print(f"[phone-sim] done: {dict(sim.stats)}; Basic sign-ins {client.basic_sent}", flush=True)
+    print(f"[phone-sim] done: {dict(sim.stats)}; requests sent with Basic {client.basic_sent}", flush=True)
     return 0
 
 

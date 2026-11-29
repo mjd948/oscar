@@ -62,7 +62,10 @@ password of 14 or more characters, and the role `mobile-ingest`. Then add the na
 **Allowed Users**.
 
 On the phone, enter the node's address, the lane key, this user and its password, and use **Test
-connection**. The phone signs in with Basic once and then reuses the node's `OSCAR_SESSION` cookie.
+connection**. The phone sends Basic credentials until the node sets an `OSCAR_SESSION` cookie,
+then reuses the cookie. The node sets one when it verifies the password afresh; for 30 s after a
+verification it answers Basic requests from a cache without a new session, so a phone that
+restarts within that time sends Basic for up to 30 s.
 
 ## Reaching the node over Tailscale
 
