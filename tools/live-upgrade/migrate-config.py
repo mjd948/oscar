@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Carry an OSCAR 3.5 node's lanes and site settings into a fresh OSCAR 3.11 config.json.
+Carry an older OSCAR node's lanes and site settings into a fresh config.json written by `oscar init`.
+Used for 3.5 -> 3.11 (2026-11-17) and for the 3.12 -> 4.0 clean start (2026-11-29).
 
     python3 -I migrate-config.py --live 3.5/config.json --fresh 3.11/config.json --out new.json \
         [--video-retention-days 7|ornl] [--ocr-alarms-only|--ocr-all-occupancies] \
-        [--rpm-host OLD=NEW ...] [--camera-host OLD=NEW ...]
+        [--rpm-host OLD=NEW ...] [--camera-host OLD=NEW ...] [--carry-users]
 
 Only lanes and the OSCAR service's site settings are taken from the 3.5 file. Everything else in
 the fresh 3.11 file (database, journal, bucket, MQTT, security modules) is kept as 3.11 wrote it:
@@ -18,6 +19,10 @@ Per lane (LaneConfig and MobileDetectorConfig):
   * cameras: the 3.5 form remoteHost "h" + streamPath ":9001/cam1" becomes remoteHost "h:9001" +
     streamPath "/cam1". 3.11 joins them with a "/", so the old form never connects;
   * names longer than 12 characters are refused (3.11 will not initialize such a lane).
+
+--carry-users replaces the fresh Users module's accounts with the old node's (PBKDF2 hashes, so every
+password, including admin's, stays what it was). Roles stay as the fresh release defines them; an
+account whose role the fresh release lacks is refused.
 
 --rpm-host / --camera-host rewrite endpoints (a rehearsal points the RPMs at local simulators
 instead of the site simulator the live node is attached to). The script prints a report and exits
@@ -36,12 +41,13 @@ MAX_LANE_NAME = 12
 
 LANE_KEYS = ["objClass", "id", "name", "uniqueID", "autoStart", "autoDelete", "moduleClass",
              "location", "operationalViewKeys", "extendedOccupancyThresholdMinutes",
-             "laneOptionsConfig", "detectorConfig"]
+             "laneOptionsConfig", "detectorConfig", "webRelayConfig"]
 # OcrConfig fields in 3.11 (sensorhub-system-lane .../config/OcrConfig.java)
 OCR_KEYS = ["objClass", "enabled", "alarmsOnly", "modelDir", "readContainerIds", "readPlates",
             "cameraUids", "framesPerVideo", "containerMinConfidence", "plateMinConfidence",
             "ignoreTopFraction", "ignoreBottomFraction"]
 SERVICE_KEYS = ["nodeId", "webIdApiRoot", "statsFrequencyMinutes"]
+REALM = "org.sensorhub.impl.security.BasicSecurityRealmConfig"
 
 
 class MigrationError(Exception):
@@ -107,6 +113,20 @@ def migrate_lane(module, args, rpm_hosts, camera_hosts, notes):
     return lane
 
 
+def carry_users(live, out, notes):
+    old = next((m for m in live if m.get("objClass") == REALM), None)
+    new = next((m for m in out if m.get("objClass") == REALM), None)
+    if old is None or new is None:
+        raise MigrationError("--carry-users: a Users (BasicSecurityRealm) module is missing on one side")
+    roles = {r.get("id") for r in new.get("roles") or []}
+    for user in old.get("users") or []:
+        missing = [r for r in user.get("roles") or [] if r not in roles]
+        if missing:
+            raise MigrationError(f"user {user.get('id')!r} has roles the fresh release lacks: {missing}")
+    new["users"] = copy.deepcopy(old.get("users") or [])
+    notes.append("Users: carried " + ", ".join(u.get("id", "?") for u in new["users"]) + " (passwords unchanged)")
+
+
 def migrate(live, fresh, args):
     rpm_hosts = parse_map(args.rpm_host)
     camera_hosts = parse_map(args.camera_host)
@@ -137,6 +157,9 @@ def migrate(live, fresh, args):
     else:
         notes.append("OSCAR service: video retention left at ORNL's 3.11 default")
 
+    if args.carry_users:
+        carry_users(live, out, notes)
+
     taken = {m.get("id") for m in out}
     for lane in lanes:
         if lane.get("id") in taken:
@@ -159,6 +182,8 @@ def main(argv=None):
     ap.set_defaults(ocr_alarms_only=False)
     ap.add_argument("--rpm-host", action="append", metavar="OLD=NEW")
     ap.add_argument("--camera-host", action="append", metavar="OLD=NEW")
+    ap.add_argument("--carry-users", action="store_true",
+                    help="replace the fresh accounts with the old node's (passwords unchanged)")
     args = ap.parse_args(argv)
 
     try:

@@ -92,5 +92,44 @@ class MigrateConfigTest(unittest.TestCase):
         self.assertEqual(run(live=clash)[0], 1)
 
 
+REALM_LIVE = {"objClass": mc.REALM, "id": "realm-old", "name": "Users",
+              "users": [{"id": "admin", "password": "{PBKDF2}old", "roles": ["admin"]},
+                        {"id": "operator", "password": "{PBKDF2}op", "roles": ["operator"]}],
+              "roles": [{"id": "admin"}, {"id": "operator"}]}
+REALM_FRESH = {"objClass": mc.REALM, "id": "realm-new", "name": "Users",
+               "users": [{"id": "admin", "password": "{PBKDF2}new", "roles": ["admin"]}],
+               "roles": [{"id": "admin"}, {"id": "operator"}, {"id": "viewer"}]}
+
+
+class CarryUsersTest(unittest.TestCase):
+    def test_users_left_alone_without_flag(self):
+        rc, out = run(live=LIVE + [REALM_LIVE], fresh=FRESH + [REALM_FRESH])
+        self.assertEqual(rc, 0)
+        realm = next(m for m in out if m["objClass"] == mc.REALM)
+        self.assertEqual([u["password"] for u in realm["users"]], ["{PBKDF2}new"])
+
+    def test_carries_accounts_keeps_fresh_roles_and_module(self):
+        rc, out = run("--carry-users", live=LIVE + [REALM_LIVE], fresh=FRESH + [REALM_FRESH])
+        self.assertEqual(rc, 0)
+        realm = next(m for m in out if m["objClass"] == mc.REALM)
+        self.assertEqual(realm["id"], "realm-new")
+        self.assertEqual([u["id"] for u in realm["users"]], ["admin", "operator"])
+        self.assertEqual(realm["users"][0]["password"], "{PBKDF2}old")
+        self.assertEqual(len(realm["roles"]), 3)
+
+    def test_refuses_unknown_role(self):
+        live_realm = dict(REALM_LIVE, users=[{"id": "x", "password": "p", "roles": ["supervisor"]}])
+        rc, _ = run("--carry-users", live=LIVE + [live_realm], fresh=FRESH + [REALM_FRESH])
+        self.assertEqual(rc, 1)
+
+    def test_carries_web_relay_config(self):
+        live = [dict(m) for m in LIVE]
+        live[2] = dict(live[2], webRelayConfig={"enabled": False, "primaryPort": 80})
+        rc, out = run(live=live)
+        self.assertEqual(rc, 0)
+        lane = next(m for m in out if m.get("uniqueID") == "NSDD1")
+        self.assertEqual(lane["webRelayConfig"], {"enabled": False, "primaryPort": 80})
+
+
 if __name__ == "__main__":
     unittest.main()

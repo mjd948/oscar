@@ -174,6 +174,7 @@ case $status in
   ready-no-deploy)  subj="tested, not deployed (dry run)" ;;
   rolled-back)      subj="deploy FAILED, rolled back" ;;
   stopped-conflict) subj="needs you: merge conflict, nothing changed" ;;
+  stopped-fresh-start) subj="needs you: release needs a planned fresh install, nothing changed" ;;
   tests-failed)     subj="needs you: tests failed, nothing changed" ;;
   *)                subj="needs you: job error ($status)" ;;
 esac

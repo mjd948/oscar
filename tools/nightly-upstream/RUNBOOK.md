@@ -42,6 +42,7 @@ what changed for them, what was done, and whether they need to do anything.
   - `ready-no-deploy` (when NO_DEPLOY=1 and everything passed)
   - `rolled-back`
   - `stopped-conflict`
+  - `stopped-fresh-start` (the release refuses an in-place upgrade from live's version; see step 1)
   - `tests-failed`
   - `error`
 - Background reading if you need it:
@@ -72,6 +73,12 @@ what changed for them, what was done, and whether they need to do anything.
 ## Steps
 
 ### 1. Fetch and dry-run the merge
+- **Clean-start check first.** Read the release notes and
+  `git show RELEASE_TAG:dist/release/oscar-setup.sh | grep -n "In-place upgrades to OSCAR"`. If the
+  release refuses an in-place upgrade from live's version (as 4.0.0 refused every 3.x: "Pre-4.0
+  pilot installations must perform a fresh OSCAR 4.0.0 install"), status `stopped-fresh-start`:
+  merge nothing, touch nothing. Summarize what the release changes and that a person must plan the
+  fresh install (the 3.12 -> 4.0 one is recorded in `LIVE_UPGRADE_PLAN.md`). Then stop.
 - In the parent and in osh-core, modules and the viewer: `git fetch origin` and
   `git fetch my-fork`. The wrapper already fetched `RELEASE_TAG`. Don't run
   `git fetch origin --tags` in the parent: our fork's `v3.11.0` differs from ORNL's, so it's
@@ -198,8 +205,8 @@ A failure here means `tests-failed`. If NO_DEPLOY=1, stop after the cleanup with
    A new version gets new image tags by itself.
 3. Unzip to a temp dir, then move it to `/opt/oscar/oscar-<ver>-mjd948.N`.
 4. **Prepare the new dir's `.env`:**
-   - Copy over `.env`, `secrets/`, `tls/` and `.oscar-volume-adoption` (if present) from the
-     live dir.
+   - Copy over `.env`, `secrets/`, `tls/` and `.oscar-init-state` from the live dir (ORNL's 4.x
+     upgrade contract; `.oscar-volume-adoption` is retired since 4.0.0).
    - Keep `OSCAR_GUI_UPDATE=disabled`, the heap `-Xmx4g` and backups as they were.
    - Run `python3 -I tools/live-upgrade/merge-env.py <new dir>/.env <new dir>/.env.example`
      **before any build**. It:
