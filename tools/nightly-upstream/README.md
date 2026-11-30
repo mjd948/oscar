@@ -1,7 +1,7 @@
 # Nightly ORNL catch-up
 
 Every night at 3:00 am US Eastern, a systemd timer (`oscar-nightly-upstream.timer`) checks
-whether ORNL has published an OSCAR release that `ornl-3.11-rollin` doesn't contain yet.
+whether ORNL has published an OSCAR release that `live` doesn't contain yet.
 - **Nothing new:** it exits in about a second. No Claude, no email.
 - **A new release:** it runs Claude Code headless with [RUNBOOK.md](RUNBOOK.md): merge, test,
   build, rehearse in dind, deploy, then roll back automatically if live isn't healthy. It then
@@ -34,15 +34,16 @@ bash install.sh              # installs/updates the script, runbook and timer (r
 | releases already tried | `/var/lib/oscar-nightly/attempted` (each tag is tried once) |
 
 ## Fork-first changes (our own fixes and features)
-On 2026-11-28 the `ornl-3.11-rollin` branches were re-synced to ORNL 3.12.2. They now equal ORNL
+On 2026-11-28 these branches were re-synced to ORNL 3.12.2, and on 2026-11-29 merged with ORNL
+4.0.0. On 2026-11-30 they were renamed from `ornl-3.11-rollin` to `live`, a name with no version
+in it; old `v*-mjd948.*` tags still point at the same commits. They now equal ORNL
 plus our tools and a short list of our own changes. The user tests those on live before
-offering them to ORNL. The branch name stayed, to keep this job, `.gitmodules` and old tags
-working.
+offering them to ORNL.
 
 1. **Start from ORNL.** Create the change on its own branch in the submodule it belongs to,
    started from ORNL's latest `main` (`OSCAR` in osh-core): `fix/<topic>` or `feat/<topic>`.
    Push it to `my-fork`. Starting from ORNL keeps a later PR clean.
-2. **Test it on live.** Merge the branch into `ornl-3.11-rollin` with `--no-ff`, bump the
+2. **Test it on live.** Merge the branch into `live` with `--no-ff`, bump the
    submodule pin in the parent, then build, rehearse and deploy it as `v<ver>-mjd948.N`. The
    user tests it there.
 3. **Offer it to ORNL** only when the user says so: open the PR from the same branch, rebased
@@ -54,7 +55,7 @@ working.
 | Fork-first branch | Repo | What it does | Upstream |
 |---|---|---|---|
 | `fix/rs350-summary-card-counts` | oscar-viewer | RS-350 gamma/neutron counts on the mobile summary card (rebased on ORNL 4.0 main 2026-11-29) | not yet offered |
-| `feat/phone-detector` | osh-oakridge-modules, oscar-viewer, oscar | OSCAR-MIKE phones as mobile lanes: push endpoint, phone driver, walker map, node config, phone mock, guide and the app contract fixtures (on ORNL main 2026-11-30). Rollin's copy is `feat/phone-detector-4.0`, not merged yet | not yet offered |
+| `feat/phone-detector` | osh-oakridge-modules, oscar-viewer, oscar | OSCAR-MIKE phones as mobile lanes: push endpoint, phone driver, walker map, node config, phone mock, guide and the app contract fixtures (on ORNL main 2026-11-30). The live branch's copy is `feat/phone-detector-4.0`, not merged yet | not yet offered |
 
 Also carried, test-only: `SharedReceiveDataTest.java` (modules, D5 EOF handling), and the
 mobile-lane case in `DashboardLaneHealth.cy.tsx` (viewer).

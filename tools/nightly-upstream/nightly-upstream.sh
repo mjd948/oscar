@@ -79,8 +79,8 @@ git fetch -q --no-tags origin "+refs/heads/*:refs/remotes/origin/*" "refs/tags/$
 git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null || { log "tag $TAG not fetched"; exit 1; }
 
 if [ -z "$FORCE_TAG" ]; then
-  if git merge-base --is-ancestor "refs/tags/$TAG" my-fork/ornl-3.11-rollin; then
-    log "$TAG is already in ornl-3.11-rollin; nothing to do"; exit 0
+  if git merge-base --is-ancestor "refs/tags/$TAG" my-fork/live; then
+    log "$TAG is already in live; nothing to do"; exit 0
   fi
   if grep -q "^$TAG " "$STATE_DIR/attempted" 2>/dev/null; then
     log "$TAG was already attempted ($(grep "^$TAG " "$STATE_DIR/attempted" | tail -1)); rerun with --force-tag"; exit 0
@@ -110,19 +110,19 @@ case $ls_before in healthy*) ;; *) [ -n "$skip_reason" ] || skip_reason="live is
 # holds commits that never reached the fork (a deploy whose push failed); those need a human.
 unpushed=""
 for p in . include/osh-core include/osh-oakridge-modules web/oscar-viewer; do
-  n=$(git -C "$p" rev-list --count my-fork/ornl-3.11-rollin..ornl-3.11-rollin 2>/dev/null || echo 0)
+  n=$(git -C "$p" rev-list --count my-fork/live..live 2>/dev/null || echo 0)
   [ "$n" = 0 ] || unpushed="$unpushed $p($n)"
 done
 if [ -n "$unpushed" ]; then
   [ -n "$skip_reason" ] || skip_reason="the nightly checkout has commits that were never pushed to GitHub:$unpushed"
 elif [ -z "$skip_reason" ]; then
-  git merge --abort 2>/dev/null; git checkout -q -f ornl-3.11-rollin && git reset -q --hard my-fork/ornl-3.11-rollin
+  git merge --abort 2>/dev/null; git checkout -q -f live && git reset -q --hard my-fork/live
   git submodule update -q --init --force
   for p in include/osh-core include/osh-oakridge-modules web/oscar-viewer; do
     git -C "$p" merge --abort 2>/dev/null
-    git -C "$p" checkout -q -f -B ornl-3.11-rollin my-fork/ornl-3.11-rollin
+    git -C "$p" checkout -q -f -B live my-fork/live
   done
-  [ "$(git rev-parse HEAD)" = "$(git rev-parse my-fork/ornl-3.11-rollin)" ] || skip_reason="could not reset the nightly checkout"
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse my-fork/live)" ] || skip_reason="could not reset the nightly checkout"
 fi
 if [ -n "$skip_reason" ]; then
   log "skipping: $skip_reason"

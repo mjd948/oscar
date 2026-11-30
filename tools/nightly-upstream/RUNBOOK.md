@@ -1,6 +1,6 @@
 # OSCAR nightly upstream runbook
 
-Goal: bring ORNL release `RELEASE_TAG` into our `ornl-3.11-rollin` branches. Test it, build it,
+Goal: bring ORNL release `RELEASE_TAG` into our `live` branches. Test it, build it,
 rehearse it beside live, deploy it, and roll back if live is not healthy. Then report.
 
 The branch keeps its old name, but it follows ORNL's current line (3.12 and later). Since the
@@ -52,10 +52,10 @@ what changed for them, what was done, and whether they need to do anything.
     `osh-fork-topology.md` and `oscar-311-scratch-stack.md`.
 
 ## Layout
-- **Parent repo:** `CHECKOUT` (the wrapper has already reset it to `my-fork/ornl-3.11-rollin`).
+- **Parent repo:** `CHECKOUT` (the wrapper has already reset it to `my-fork/live`).
 - **Submodules:**
   - `include/osh-core`, `include/osh-oakridge-modules` and `web/oscar-viewer`: on branch
-    `ornl-3.11-rollin`, with remotes `origin` = ORNL and `my-fork` = our fork.
+    `live`, with remotes `origin` = ORNL and `my-fork` = our fork.
   - `include/osh-addons` and `docs/video-guides`: just follow ORNL's pin.
 - **Live:** Compose project `oscar`, the newest release dir under `/opt/oscar/`, with containers
   `oscar-oscar-1`, `oscar-postgres-1` and `oscar-gateway-1`. Find the live dir with `docker inspect
@@ -86,14 +86,14 @@ what changed for them, what was done, and whether they need to do anything.
 - Find ORNL's submodule pins at `RELEASE_TAG`: `git ls-tree RELEASE_TAG include/ web/ docs/`.
   Per submodule, the ORNL side is that pinned commit.
 - For each of osh-core, modules, viewer and the parent, run
-  `git merge-tree --write-tree --name-only ornl-3.11-rollin <ornl side>`.
+  `git merge-tree --write-tree --name-only live <ornl side>`.
   - If every one is already an ancestor (nothing to merge) and NO_DEPLOY=0: status `error`,
     with a note saying "already merged", then stop.
   - If NO_DEPLOY=1 (a dry run), skip to step 3 on the current rollin branches.
 - **Conflicts**, other than the parent's gitlink paths: status `stopped-conflict`. For each
   conflict, list:
   - the repo and file,
-  - our commits that touched it (`git log --oneline <merge-base>..ornl-3.11-rollin -- <file>`),
+  - our commits that touched it (`git log --oneline <merge-base>..live -- <file>`),
   - ORNL's commits that touched it.
 
   Explain in plain words what clashed. Then stop.
@@ -105,14 +105,14 @@ what changed for them, what was done, and whether they need to do anything.
 
 ### 2. Merge (no conflicts)
 - In osh-core, modules and the viewer:
-  `git merge --no-ff <ornl side> -m "Merge ORNL <ver> (<repo> <short sha>) into ornl-3.11-rollin"`.
+  `git merge --no-ff <ornl side> -m "Merge ORNL <ver> (<repo> <short sha>) into live"`.
 - osh-addons and video-guides: check out ORNL's pinned commit.
 - Parent: run `git merge --no-ff RELEASE_TAG`. Then `git add` the five submodule paths at their new
   commits, and commit with a message that summarizes the ORNL release notes
   (`gh release view RELEASE_TAG -R ORNL/oscar`).
 - **Watch for silent losses.** A clean merge can still drop our work: on 3.11.15, `RS350Sensor`
   lost our `LocationOutput`. For each repo, compare
-  `git diff <ornl side> ornl-3.11-rollin --stat` before and after the merge. Every file where our
+  `git diff <ornl side> live --stat` before and after the merge. Every file where our
   diff from ORNL shrank sharply needs a look. A loss you can't explain means `tests-failed`.
 
 ### 3. Test (stop on any failure that isn't allowlisted: status `tests-failed`, push nothing)
@@ -270,7 +270,7 @@ but delete its images if disk is above 65%. The restore leaves the upgraded data
 - Add a section to `LIVE_UPGRADE_PLAN.md` in the style of the previous ones: what merged, the
   checks, the rehearsal table, the live times, and the exact rollback commands. Commit it as
   "Deploy ORNL <ver> to live (v<ver>-mjd948.N)". Tag the parent with `v<ver>-mjd948.N`.
-- Push `ornl-3.11-rollin` in osh-core, modules and the viewer to `my-fork` first, then push the
+- Push `live` in osh-core, modules and the viewer to `my-fork` first, then push the
   parent branch and tag. If a push is rejected because it isn't a fast-forward (someone pushed in
   the meantime), don't force it: report it in the summary.
 - Update memory `oscar-live-node-3-11.md`:
