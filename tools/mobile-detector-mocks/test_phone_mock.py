@@ -16,6 +16,33 @@ spec.loader.exec_module(pm)
 USER, PASSWORD = "scratch-phone", "a-long-scratch-password"
 BASIC = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
 
+CONTRACT_DIR = os.environ.get("OSCAR_CONTRACT_DIR") or os.path.join(
+    HERE, "..", "..", "include", "osh-oakridge-modules", "sensors", "sensorhub-driver-phone",
+    "src", "test", "resources", "phone", "contract", "v1")
+
+
+def shape(value):
+    """The keys of a JSON value, nested; a list is the shape of its first element."""
+    if isinstance(value, dict):
+        return {k: shape(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shape(value[0])] if value else []
+    return None
+
+
+def missing_keys(sent, contract, path=""):
+    """Keys in what the mock sent that the contract fixture does not have."""
+    out = []
+    if isinstance(sent, dict) and isinstance(contract, dict):
+        for k, v in sent.items():
+            if k not in contract:
+                out.append(path + k)
+            else:
+                out += missing_keys(v, contract[k], path + k + ".")
+    elif isinstance(sent, list) and isinstance(contract, list) and sent and contract:
+        out += missing_keys(sent[0], contract[0], path + "[].")
+    return out
+
 
 class FakeNode(BaseHTTPRequestHandler):
     """The node's side as the phone sees it: Basic opens a session, the cookie then authenticates."""
@@ -155,6 +182,21 @@ class PhoneMockTest(unittest.TestCase):
         self.assertEqual(event["nuclides"][0]["name"], "Cs-137")
         self.assertLess(event["startTime"], event["endTime"])
         self.assertIn("<StartDateTime>" + event["startTime"] + "</StartDateTime>", text, "the N42 is dated to the alarm")
+
+    @unittest.skipUnless(os.path.isdir(CONTRACT_DIR), "contract fixtures not checked out (include/osh-oakridge-modules)")
+    def test_what_the_mock_sends_is_in_the_shared_contract(self):
+        _, sim = self.simulator("d3s")
+        self.run_for(sim, 12)
+        with open(os.path.join(CONTRACT_DIR, "live-batch.json")) as f:
+            live = shape(json.load(f))
+        with open(os.path.join(CONTRACT_DIR, "event.json")) as f:
+            event = shape(json.load(f))
+        for batch in self.server.batches:
+            self.assertEqual(batch["v"], 1)
+            self.assertEqual(missing_keys(shape(batch), live), [])
+        _, body = self.server.events[0]
+        sent = json.loads(body.decode().split("\r\n\r\n", 1)[1].split("\r\n--", 1)[0])
+        self.assertEqual(missing_keys(shape(sent), event), [])
 
     def test_pager_mode_sends_counts_and_an_event_without_a_file(self):
         _, sim = self.simulator("pager")
