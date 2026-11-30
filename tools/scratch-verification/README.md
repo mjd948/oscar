@@ -33,10 +33,16 @@ deployment.
 ```bash
 tools/scratch-verification/mockctl.sh start rapiscan10100   # also: rapiscan10101 rs350 d5
 docker cp oscar-oscar-1:/var/lib/oscar/config.json config.json
-python3 -I tools/scratch-verification/seed-scratch-lanes.py config.json config.new.json
+PHONE_PW_FILE=$PWD/phone-pw.txt python3 -I tools/scratch-verification/seed-scratch-lanes.py config.json config.new.json
 # stop the oscar container, copy config.new.json over /var/lib/oscar/config.json as uid 10001
 # (mode 600) with a one-shot container on the oscar_oscar_state volume, then start it again
 ```
+
+The phone lanes (Phone 1, Pager 1) are fed by `phone_mock.py`, which dials the node over HTTPS
+instead of being dialled: write a password of 14 or more characters to `phone-pw.txt` before
+seeding (the seed adds the user `scratch-phone` with role `mobile-ingest`), then after the restart
+`PHONE_PW_FILE=$PWD/phone-pw.txt tools/scratch-verification/mockctl.sh start phone` (and `pager`).
+It posts to `https://localhost` unless `PHONE_URL` says otherwise. See `docs/PHONE_DETECTORS.md`.
 
 `mockctl.sh` records each simulator's own PID (`exec` in the backgrounded subshell). Without
 that, `stop` kills the wrapper shell and the simulator keeps serving, which is exactly what an
@@ -50,7 +56,7 @@ All read the admin password from `PW_FILE`; `OSCAR_BASE` defaults to `https://os
 | script | env | what it proves |
 |---|---|---|
 | `check-outage.mjs` | `MOCK`, `LANE`, `DOWN_S`, `MOCKCTL` | the lane chip goes offline while its simulator is down and returns without a module restart |
-| `check-map.mjs` | `SHOT` | walker markers present and moving, alarm markers present, the map does not re-centre |
+| `check-map.mjs` | `SHOT`, `PHONE_LANE` (Phone 1, `""` to skip), `PHONE_WAIT_S` | walker markers present and moving, alarm markers present, the map does not re-centre; with `phone_mock.py` running, the phone walker turns red during its alarm, its popup shows gamma, dose, detector and detector battery, and its title reads "Position as of" while counts arrive without fixes |
 | `check-alarm-clear.mjs` | `OBS`, `CS` | the alarm popup links to the event, and a Code 9 adjudication clears the marker |
 | `check-video.mjs` | `CPID` (oscar container PID), `LANE`, `RTSP_PORT` | live HLS plays, survives a 45 s RTSP cut in the container's netns, and resumes unattended |
 | `check-dashboards.mjs` | `MODE` (`capture` on an old viewer, `check`), `OUT` / `SEED` | ORNL's `/dashboards` renders, home is ORNL's Dashboard, and a browser seeded with dashboards saved by our pre-3.12 viewer loads with no page errors. Our own widget-dashboard checks were retired on 2026-11-28 with the move to ORNL's dashboards |
