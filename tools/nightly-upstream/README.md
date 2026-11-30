@@ -54,6 +54,25 @@ working.
 | Fork-first branch | Repo | What it does | Upstream |
 |---|---|---|---|
 | `fix/rs350-summary-card-counts` | oscar-viewer | RS-350 gamma/neutron counts on the mobile summary card (rebased on ORNL 4.0 main 2026-11-29) | not yet offered |
+| `feat/phone-detector` | osh-oakridge-modules, oscar-viewer, oscar | OSCAR-MIKE phones as mobile lanes: push endpoint, phone driver, walker map, node config, phone mock, guide and the app contract fixtures (on ORNL main 2026-11-30). Rollin's copy is `feat/phone-detector-4.0`, not merged yet | not yet offered |
 
 Also carried, test-only: `SharedReceiveDataTest.java` (modules, D5 EOF handling), and the
 mobile-lane case in `DashboardLaneHealth.cy.tsx` (viewer).
+
+## OSCAR-MIKE contract (keep the server and the phone app in step)
+
+The phone app talks to the node in two ways: its own lane through the phone detector's
+`/buckets/mobile` endpoint, and secondary inspection through stock ORNL calls. The contract is
+written down in `docs/PHONE_DETECTORS.md` ("The contract with the app"), and its example
+messages live in `include/osh-oakridge-modules/sensors/sensorhub-driver-phone/src/test/resources/phone/contract/v1/`.
+
+- **Changing the node side** (`MobileIngestHandler`, `MobileEventLedger`, `PhoneLiveBatch`,
+  `PhoneEvent`, `PhonePushSensor`, `BucketHandler`, the `mobile-ingest` role, or any stock call in
+  `stock-api.json`): update the fixtures in the same change, copy them into OSCAR-MIKE
+  (`core/src/test/resources/oscar-contract/v1/`, with the modules commit in `SOURCE`), and make
+  the app follow before deploying.
+- **Changing the app side** (`core/remote/*`, `OscarExport`): see OSCAR-MIKE's `CLAUDE.md`; it
+  points back here.
+- **ORNL changes:** `contract-check.sh` runs every night after the merge (RUNBOOK step 3).
+- Fork notes go in this README, never in ORNL's `CLAUDE.md` or `AGENTS.md`, so they stay out of
+  upstream PRs.

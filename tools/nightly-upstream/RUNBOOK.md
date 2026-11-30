@@ -121,6 +121,12 @@ what changed for them, what was done, and whether they need to do anything.
   - `npx cypress run --component --browser electron` (NOT the npm script; chrome isn't installed)
   - `npm run build`
   - Record the pass counts.
+- **Phone contract:** `bash tools/nightly-upstream/contract-check.sh`. It checks that ORNL's
+  adjudication record, adjudication codes, definitions and adjudication upload parameters are
+  still what the OSCAR-MIKE app sends, then runs the phone mock against the shared fixtures. A
+  failure is `tests-failed`: name each difference in the summary in plain words ("ORNL renamed
+  the adjudication field vehicleId; phone inspections would be refused until the app follows").
+  It says "skipped" until the phone detector is merged into rollin; that is not a failure.
 - **Release metadata:** `node tools/validate-release-metadata.js`, plus
   `node --test tools/update-version.test.js tools/collect-release-contributors.test.js`.
 - **Gradle:** add `-Dorg.gradle.jvmargs=-Xmx2g --max-workers=2 --no-parallel` to every
