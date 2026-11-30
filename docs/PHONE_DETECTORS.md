@@ -125,3 +125,56 @@ and `check-map.mjs` checks the walker, its popup and the stale-position title (s
 401 means the sign-in failed; 403 that the user may not post to that lane; 404 that the lane does
 not exist or is stopped. The server side is `MobileIngestHandler` and `PhonePushSensor` in
 `include/osh-oakridge-modules`.
+
+## The contract with the app
+
+The phone app (OSCAR-MIKE) and the node agree on the messages above and on a few stock OSCAR
+calls. This section is the list to check when either side changes.
+
+**Source of truth.** Example messages live in `include/osh-oakridge-modules`, under
+`sensors/sensorhub-driver-phone/src/test/resources/phone/contract/v1/` (see its `README.md`):
+the live batch, the event, every reply, a secondary-inspection adjudication command, and
+`stock-api.json`. Three tests read them:
+
+- `PhoneContractFixturesTest` (modules): the node parses every fixture.
+- `test_phone_mock.py` (here): everything `phone_mock.py` sends is in the fixtures.
+- OSCAR-MIKE's `OscarContractTest`: the app writes the fixtures, from a byte-for-byte copy
+  that its `tools/check-oscar-contract.sh` compares with this one.
+
+**Versions.** Every phone body carries `v`. The node reads `v: 1` and refuses anything else with
+a 400. A breaking change gets a `v2/` folder, and the node reads both versions for one release
+before the app stops sending the old one.
+
+**What the phone lane needs from the node (the phone-detector change):**
+
+| Piece | Node | App |
+|---|---|---|
+| Upload endpoint and replies | `MobileIngestHandler`, `MobileEventLedger` | `OscarClient`, `OscarUplink`, `UplinkStore` |
+| Live batch | `PhoneLiveBatch` | `OscarFeed` (`liveBatch`) |
+| Event | `PhoneEvent` | `OscarExport.event` |
+| Sign-in | `mobile-ingest` role, `BucketHandler`'s per-bucket check, the `OSCAR_SESSION` cookie | `OscarSession` |
+| Lane | `PhonePushSensor`, UID `urn:osh:sensor:phone:<lane>` | lane id `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` |
+
+**What secondary inspection needs from stock OSCAR** (no phone-detector code; `stock-api.json`
+has the exact list):
+
+- ConSys `/api/systems`, `/api/datastreams`, `/api/observations` and
+  `/api/controlstreams/{id}/commands`
+- `POST /buckets/adjudication` with `occupancyObsId`, `laneUid` and `webIdEnabled`
+- the adjudication command's fields, in `RADHelper`'s order: `feedback`, `adjudicationCode`,
+  `isotopesCount`, `isotopes`, `secondaryInspectionStatus`, `filePathCount`, `filePaths`,
+  `occupancyObsId`, `vehicleId`
+- the codes 1-11 of the viewer's `AdjudicationConstants.ts`, and the definitions
+  `PillarOccupancyCount`, `Feedback` and `urn:osh:def:property:CustomAdjudicationCodes`
+
+A change to any of those breaks the phone's inspections even though no phone code changed.
+
+**Checklist for a change on either side:**
+
+1. Does it change a message, a reply, a status code, the sign-in, or one of the stock calls
+   above? If not, nothing more to do.
+2. Update the fixtures first, then both sides' code, in the same piece of work.
+3. Copy the fixtures into OSCAR-MIKE (`core/src/test/resources/oscar-contract/v1/`) and record
+   the modules commit in its `SOURCE` file.
+4. Run `PhoneContractFixturesTest`, `test_phone_mock.py` and OSCAR-MIKE's `OscarContractTest`.
+5. If old phones would break, bump `v` instead.
