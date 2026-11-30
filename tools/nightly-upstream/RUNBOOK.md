@@ -14,9 +14,15 @@ what changed for them, what was done, and whether they need to do anything.
 ## Ground rules (never break these)
 - **Push only to `my-fork`.** Never push to `origin` (ORNL). Never force-push. Never run
   `git submodule sync`.
-- **Never resolve a merge conflict.** A conflict anywhere, except the parent repo's submodule
-  pointers, means status `stopped-conflict`: abort the merges and STOP. Leave live and the fork as
-  they were.
+- **Never resolve a code conflict.** A conflict anywhere means status `stopped-conflict`: abort
+  the merges and STOP, leaving live and the fork as they were. There are two exceptions, which you
+  resolve and then carry on:
+  - the parent repo's submodule pointers (step 2 sets them);
+  - **list files**, where every conflicting hunk is lines added on both sides and keeping both
+    is obviously right: `.gitignore`, `.dockerignore`, `.gitattributes`, `CODEOWNERS`. Keep ORNL's
+    lines, then ours, drop exact duplicates, and name each such file in the summary. (4.0.0 stopped
+    on one `.gitignore` hunk: ORNL's `.storage-script-test.*/` beside our `.vscode/` and `.claude/`.)
+    If a hunk removes or changes a line on either side, it is a real conflict: stop.
 - **Leave these alone:** Docker data volumes (`oscar_oscar_state`, `oscar_postgres_data`), the
   admin password, `.env` secrets, and `/srv/oscar-3.5-archive`. Never delete a release dir that
   live or the rollback target uses.
@@ -90,7 +96,8 @@ what changed for them, what was done, and whether they need to do anything.
   - If every one is already an ancestor (nothing to merge) and NO_DEPLOY=0: status `error`,
     with a note saying "already merged", then stop.
   - If NO_DEPLOY=1 (a dry run), skip to step 3 on the current rollin branches.
-- **Conflicts**, other than the parent's gitlink paths: status `stopped-conflict`. For each
+- **Conflicts**, other than the parent's gitlink paths and the list files allowed under the
+  ground rules: status `stopped-conflict`. For each
   conflict, list:
   - the repo and file,
   - our commits that touched it (`git log --oneline <merge-base>..ornl-3.11-rollin -- <file>`),

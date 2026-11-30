@@ -78,12 +78,19 @@ git fetch -q --no-tags origin "+refs/heads/*:refs/remotes/origin/*" "refs/tags/$
   && git fetch -q my-fork || { log "git fetch failed"; exit 1; }
 git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null || { log "tag $TAG not fetched"; exit 1; }
 
+# Our fork's rollin tip: a release that failed against one tip is tried again once rollin moves
+# (a fix pushed, a branch merged), instead of never again.
+FORK_TIP=$(git rev-parse my-fork/ornl-3.11-rollin)
 if [ -z "$FORCE_TAG" ]; then
   if git merge-base --is-ancestor "refs/tags/$TAG" my-fork/ornl-3.11-rollin; then
     log "$TAG is already in ornl-3.11-rollin; nothing to do"; exit 0
   fi
-  if grep -q "^$TAG " "$STATE_DIR/attempted" 2>/dev/null; then
-    log "$TAG was already attempted ($(grep "^$TAG " "$STATE_DIR/attempted" | tail -1)); rerun with --force-tag"; exit 0
+  last=$(grep "^$TAG " "$STATE_DIR/attempted" 2>/dev/null | tail -1)
+  if [ -n "$last" ]; then
+    if [ "$(echo "$last" | awk '{print $4}')" = "$FORK_TIP" ]; then
+      log "$TAG was already attempted against this rollin tip ($last); rerun with --force-tag"; exit 0
+    fi
+    log "$TAG was attempted before ($last), but rollin has moved since; trying again"
   fi
 fi
 
@@ -95,7 +102,7 @@ log "new ORNL release $TAG; run dir $RUN_DIR (no-deploy=$NO_DEPLOY)"
 
 finish() { # status, subject-suffix, body-file ; records the attempt and mails
   local status=$1 subj=$2 body=$3
-  [ "$status" = skipped ] || printf '%s %s %s\n' "$TAG" "$status" "$RUN_ID" >>"$STATE_DIR/attempted"
+  [ "$status" = skipped ] || printf '%s %s %s %s\n' "$TAG" "$status" "$RUN_ID" "$FORK_TIP" >>"$STATE_DIR/attempted"
   send_mail "[OSCAR nightly] $TAG: $subj" "$body" && log "emailed $EMAIL_TO ($status)" || log "EMAIL FAILED"
 }
 

@@ -31,7 +31,7 @@ bash install.sh              # installs/updates the script, runbook and timer (r
 | dry run (no deploy, no push) | `oscar-nightly-upstream --no-deploy --force-tag v3.12.2` |
 | retry a release that failed | `oscar-nightly-upstream --force-tag vX.Y.Z` |
 | logs | `/var/log/oscar-nightly/<run>/` (`wrapper.log`, `claude.jsonl`, `summary.md`) |
-| releases already tried | `/var/lib/oscar-nightly/attempted` (each tag is tried once) |
+| releases already tried | `/var/lib/oscar-nightly/attempted` (a tag is tried once per rollin tip: push a fix or merge a branch into rollin and the next night tries it again) |
 
 ## Fork-first changes (our own fixes and features)
 On 2026-11-28 the `ornl-3.11-rollin` branches were re-synced to ORNL 3.12.2. They now equal ORNL
