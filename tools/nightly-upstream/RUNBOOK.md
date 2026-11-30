@@ -14,15 +14,17 @@ what changed for them, what was done, and whether they need to do anything.
 ## Ground rules (never break these)
 - **Push only to `my-fork`.** Never push to `origin` (ORNL). Never force-push. Never run
   `git submodule sync`.
-- **Never resolve a code conflict.** A conflict anywhere means status `stopped-conflict`: abort
-  the merges and STOP, leaving live and the fork as they were. There are two exceptions, which you
-  resolve and then carry on:
-  - the parent repo's submodule pointers (step 2 sets them);
-  - **list files**, where every conflicting hunk is lines added on both sides and keeping both
-    is obviously right: `.gitignore`, `.dockerignore`, `.gitattributes`, `CODEOWNERS`. Keep ORNL's
-    lines, then ours, drop exact duplicates, and name each such file in the summary. (4.0.0 stopped
-    on one `.gitignore` hunk: ORNL's `.storage-script-test.*/` beside our `.vscode/` and `.claude/`.)
-    If a hunk removes or changes a line on either side, it is a real conflict: stop.
+- **Do all merge work on a work branch, `nightly/RELEASE_TAG`,** in each repo you change (parent,
+  osh-core, modules, viewer), started from `ornl-3.11-rollin`. `ornl-3.11-rollin` moves only in
+  step 8, by fast-forward to the work branch, and only after the tests, the rehearsal and the
+  live health gate all passed.
+- **You resolve conflicts yourself** (step 2b), then prove the result with the same tests,
+  contract check, rehearsal and health gate as a clean merge. Every resolution is explained in the
+  summary. Stop with `stopped-conflict` only when a conflict fails the confidence test in step 2b.
+  Never "resolve" by dropping a whole side without checking what it carried.
+- **Never lose a feature live has.** Whatever build live runs must be contained in what you deploy
+  (step 1, "Live build check"). The phone lanes (`feat/phone-detector-4.0`) are the example: 4.0.1
+  stopped because live ran them and rollin did not have them.
 - **Leave these alone:** Docker data volumes (`oscar_oscar_state`, `oscar_postgres_data`), the
   admin password, `.env` secrets, and `/srv/oscar-3.5-archive`. Never delete a release dir that
   live or the rollback target uses.
@@ -38,8 +40,10 @@ what changed for them, what was done, and whether they need to do anything.
   container with `--memory 3500m`, and one heavy job at a time.
 - **On anything this runbook does not cover, or a step you can't make pass: stop safely and
   report.** Don't improvise on live. A stop means:
-  - live still runs the version it ran before,
-  - nothing is pushed,
+  - live still runs the version it ran before (or was rolled back to it),
+  - `ornl-3.11-rollin` is not pushed. If you made merge or conflict commits, push the
+    `nightly/RELEASE_TAG` branches to `my-fork` (no force) so a person can pick up from them, and
+    name them in the summary,
   - any rehearsal container is cleaned up.
 - Always finish by writing `RUN_DIR/result.json` and `RUN_DIR/summary.md`, even on failure:
   `{"status": "...", "release": "RELEASE_TAG", "live_version": "...", "notes": "..."}`. Valid
@@ -47,7 +51,7 @@ what changed for them, what was done, and whether they need to do anything.
   - `deployed`
   - `ready-no-deploy` (when NO_DEPLOY=1 and everything passed)
   - `rolled-back`
-  - `stopped-conflict`
+  - `stopped-conflict` (a conflict you could not resolve with confidence; see step 2b)
   - `stopped-fresh-start` (the release refuses an in-place upgrade from live's version; see step 1)
   - `tests-failed`
   - `error`
@@ -96,21 +100,25 @@ what changed for them, what was done, and whether they need to do anything.
   - If every one is already an ancestor (nothing to merge) and NO_DEPLOY=0: status `error`,
     with a note saying "already merged", then stop.
   - If NO_DEPLOY=1 (a dry run), skip to step 3 on the current rollin branches.
-- **Conflicts**, other than the parent's gitlink paths and the list files allowed under the
-  ground rules: status `stopped-conflict`. For each
-  conflict, list:
+- **Live build check.** Find the commit live was built from: the parent tag named like the live
+  dir (`v4.0.0-mjd948.2` for `/opt/oscar/oscar-4.0.0-mjd948.2`), else its `LIVE_UPGRADE_PLAN.md`
+  entry, else the branch the summary of the last `deployed` run names. In each repo, check
+  `git merge-base --is-ancestor <live commit> my-fork/ornl-3.11-rollin`. When rollin lacks it:
+  - find the `my-fork` branch that holds it (`git branch -r --contains <commit>`); for the phone
+    lanes that is `feat/phone-detector-4.0` in the parent, modules and the viewer;
+  - merge that branch into the work branch first (`git merge --no-ff`), before ORNL's release,
+    and treat its conflicts the same way as ORNL's (step 2b);
+  - if you can't tell which commit or branch live runs, that is not covered: stop with `error`
+    and say what you found. Never deploy something that may drop what live has.
+- **List the conflicts** for the summary. For each one:
   - the repo and file,
   - our commits that touched it (`git log --oneline <merge-base>..ornl-3.11-rollin -- <file>`),
-  - ORNL's commits that touched it.
+  - ORNL's commits that touched it, and whether ORNL's release notes mention the same change,
+  - the fork-first branch it belongs to (`git branch -r --contains <our commit>` on `my-fork`).
 
-  Explain in plain words what clashed. Then stop.
-
-  A conflict in a file that one of our fork-first branches touches usually means ORNL changed
-  the same code, or took our PR in its own form. Name the fork-first branch
-  (`git branch -r --contains <our commit>` on `my-fork`). Say whether ORNL's release notes mention
-  the same fix, so the user can decide whether to drop ours.
-
-### 2. Merge (no conflicts)
+### 2. Merge
+- In each repo, `git checkout -B nightly/RELEASE_TAG ornl-3.11-rollin`, then merge the live build's
+  branch if step 1 found one.
 - In osh-core, modules and the viewer:
   `git merge --no-ff <ornl side> -m "Merge ORNL <ver> (<repo> <short sha>) into ornl-3.11-rollin"`.
 - osh-addons and video-guides: check out ORNL's pinned commit.
@@ -122,7 +130,33 @@ what changed for them, what was done, and whether they need to do anything.
   `git diff <ornl side> ornl-3.11-rollin --stat` before and after the merge. Every file where our
   diff from ORNL shrank sharply needs a look. A loss you can't explain means `tests-failed`.
 
-### 3. Test (stop on any failure that isn't allowlisted: status `tests-failed`, push nothing)
+### 2b. Resolve conflicts
+Work one file at a time. Read both sides' commits (step 1 listed them) before touching the file.
+- **List files** (`.gitignore`, `.dockerignore`, `.gitattributes`, `CODEOWNERS`) where both sides
+  only added lines: keep ORNL's lines, then ours, drop exact duplicates.
+- **Parent submodule pointers:** step 2 sets them; never resolve them by picking a side blindly.
+- **ORNL took our change in its own form** (their release notes or commit mention the same fix,
+  or the code does the same thing): take ORNL's version, then check that the behaviour our branch
+  added is still there; re-apply only what is missing, as a separate commit on the work branch
+  ("Re-apply <what> on top of ORNL <ver>"). Say in the summary that the fork-first branch can be
+  retired.
+- **Both sides changed the same code for different reasons:** keep ORNL's change and re-apply
+  ours on top of it, so the file reads as if we had written our change after theirs. Our phone
+  lanes, the mobile-ingest role, `contract-check.sh`'s stock fields, and the fixtures under
+  `sensors/sensorhub-driver-phone/src/test/resources/phone/contract/` must survive unchanged
+  unless ORNL itself changed a stock field (then the contract check will tell you; stop with
+  `error` and explain: the phone app has to change too).
+- **Confidence test.** Resolve a conflict only if you can say in two sentences what each side
+  wanted and why the result keeps both, and a test (existing or one you add on the work branch)
+  covers the code. Otherwise `git merge --abort` everywhere, push the work branches if they hold
+  anything useful, and stop with `stopped-conflict`. Database migrations, storage routing,
+  security/auth code and `oscar-setup.sh`'s upgrade logic never pass this test: always stop on
+  those.
+- Commit each repo's merge with a message listing the files you resolved and how.
+- In the summary, add a "Conflicts I resolved" section: per file, what clashed, what you kept, and
+  the commit to look at.
+
+### 3. Test (stop on any failure that isn't allowlisted: status `tests-failed`; rollin is not pushed)
 - **Viewer** (`web/oscar-viewer`):
   - `npm ci`, `npm run lint`, `npx tsc --noEmit` if a script for it exists
   - `npx cypress run --component --browser electron` (NOT the npm script; chrome isn't installed)
@@ -277,8 +311,10 @@ but delete its images if disk is above 65%. The restore leaves the upgraded data
 - Add a section to `LIVE_UPGRADE_PLAN.md` in the style of the previous ones: what merged, the
   checks, the rehearsal table, the live times, and the exact rollback commands. Commit it as
   "Deploy ORNL <ver> to live (v<ver>-mjd948.N)". Tag the parent with `v<ver>-mjd948.N`.
-- Push `ornl-3.11-rollin` in osh-core, modules and the viewer to `my-fork` first, then push the
-  parent branch and tag. If a push is rejected because it isn't a fast-forward (someone pushed in
+- Fast-forward `ornl-3.11-rollin` to `nightly/RELEASE_TAG` in each repo
+  (`git checkout ornl-3.11-rollin && git merge --ff-only nightly/RELEASE_TAG`). Push it in
+  osh-core, modules and the viewer to `my-fork` first, then push the parent branch and tag. Also
+  push the `nightly/RELEASE_TAG` branches, so the resolution commits are easy to find. If a push is rejected because it isn't a fast-forward (someone pushed in
   the meantime), don't force it: report it in the summary.
 - Update memory `oscar-live-node-3-11.md`:
   - the live dir, release and rollback command,
@@ -302,6 +338,8 @@ but delete its images if disk is above 65%. The restore leaves the upgraded data
    one of our fork-first changes in ORNL's own form.
 3. Tests: counts passed and failed, plus anything allowlisted.
 4. The rehearsal result, and the live result with the downtime in seconds.
-5. Anything to look at. If something went wrong or needs a decision: what happened, what state
+5. If you resolved conflicts or merged the live build's branch: the "Conflicts I resolved"
+   section from step 2b, in plain words.
+6. Anything to look at. If something went wrong or needs a decision: what happened, what state
    things are in now, and what the options are.
-6. The rollback, in one line: stop, restore the snapshot, start the old dir.
+7. The rollback, in one line: stop, restore the snapshot, start the old dir.

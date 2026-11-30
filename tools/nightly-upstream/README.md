@@ -6,7 +6,13 @@ whether ORNL has published an OSCAR release that `ornl-3.11-rollin` doesn't cont
 - **A new release:** it runs Claude Code headless with [RUNBOOK.md](RUNBOOK.md): merge, test,
   build, rehearse in dind, deploy, then roll back automatically if live isn't healthy. It then
   emails the summary.
-- **A merge conflict or failed tests:** it stops with live untouched and emails.
+- **A merge conflict:** Claude resolves it on a `nightly/<tag>` branch (RUNBOOK step 2b), and the
+  result must pass the same tests, rehearsal and health gate. If live runs a build rollin lacks
+  (the phone lanes), Claude merges that branch first. It stops only on conflicts it can't resolve
+  with confidence (migrations, storage, auth, the setup script's upgrade logic), and pushes the
+  `nightly/<tag>` branches so the work isn't lost.
+- **Failed tests, a fresh-start release, or anything unclear:** it stops with live untouched and
+  emails.
 - **Rollback** after a 3.12+ upgrade means restoring the cold snapshot taken just before it
   (`tools/live-upgrade/state-snapshot.sh`, under `/opt/oscar/snapshots/`). Starting the old
   release dir on upgraded volumes stops all ingest.
@@ -48,8 +54,8 @@ working.
 3. **Offer it to ORNL** only when the user says so: open the PR from the same branch, rebased
    onto ORNL's newest `main` if needed.
 4. **When ORNL ships it,** the nightly merge takes it in by itself. If ORNL changed it, the
-   merge conflicts and the job stops and emails. Then take ORNL's version, and re-apply only
-   what is still missing.
+   merge conflicts. The nightly takes ORNL's version and re-applies only what is still missing,
+   then says in the summary that the fork-first branch can be retired.
 
 | Fork-first branch | Repo | What it does | Upstream |
 |---|---|---|---|
