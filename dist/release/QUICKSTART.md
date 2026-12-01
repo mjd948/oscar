@@ -1,6 +1,6 @@
 # OSCAR Quick Start
 
-OSCAR 4.0.0 deployment and storage operation are supported only on Windows 11 x86-64 with Docker
+OSCAR 4.0.2 deployment and storage operation are supported only on Windows 11 x86-64 with Docker
 Desktop/WSL 2 and Ubuntu Server 24.04 LTS or 26.04 LTS x86-64 with Docker Engine/Compose. macOS is limited to source
 inspection and non-deployment development; initialization, start, restart, upgrade, and storage
 operations fail closed there. Before sizing a host or configuring camera H.264 resolution, frame
@@ -8,7 +8,7 @@ rate, and keyframe intervals for `1–50` RPMs and `2–100` cameras (or optiona
 federation hub VMs), review *Recommended hardware and capacity sizing* in
 [`DEPLOYMENT.md`](DEPLOYMENT.md#recommended-hardware-and-capacity-sizing).
 
-> **Companion Video Guide:** Watch [Module 01 — Initialize OSCAR Deployment, Admin Credentials & TLS (`01-deployment-init-and-credentials.mp4`)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/01-deployment-init-and-credentials.mp4) ([WebVTT captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/01-deployment-init-and-credentials.vtt)), or browse all 33 captioned workflow guides (`en`, `es`, `fr`, `el`) in [`docs/VIDEO_GUIDES.md`](https://github.com/ORNL/oscar/blob/main/docs/VIDEO_GUIDES.md).
+> **Companion Video Guide:** Watch [Module 01 — Initialize OSCAR Deployment, Admin Credentials & TLS (`01-deployment-init-and-credentials.mp4`)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/01-deployment-init-and-credentials.mp4) ([WebVTT captions](https://github.com/ORNL/oscar-video-guides/blob/main/captions/01-deployment-init-and-credentials.vtt)), or browse all 34 captioned workflow guides (`en`, `es`, `fr`, `el`) in [`docs/VIDEO_GUIDES.md`](https://github.com/ORNL/oscar/blob/main/docs/VIDEO_GUIDES.md).
 >
 > **Try Everything Safely First (`oscar-sandbox`):** After `oscar init`, click **Guided Walkthrough** (*graduation-cap icon* in the top bar) or **Help (`?`)** (*circled question-mark icon*) to highlight console icons or launch the isolated **Hands-On Training Sandbox & Guided Academy** on `:8444` (`sudo bash oscar.sh sandbox start` on Ubuntu; `.\oscar.bat sandbox start` on Windows) to practice lane setup, live Rapiscan/camera monitoring, OCR, WCO UFF X-ray review, and alarm adjudication with zero writes to operational PostgreSQL or Parquet archives, then wipe 100% of practice data with `sandbox stop`. See [`TRAINING_SANDBOX_GUIDE.md`](../../docs/TRAINING_SANDBOX_GUIDE.md).
 >
@@ -41,7 +41,7 @@ federation hub VMs), review *Recommended hardware and capacity sizing* in
    on Windows during initialization. Once OSCAR converts that initial password into a salted PBKDF2
    hash on first boot, `init` automatically scrubs the plaintext secret from `secrets/oscar-admin-password.txt`
    (replacing it with a non-empty `# CONSUMED_AT_INIT` marker unless `OSCAR_KEEP_BOOTSTRAP_SECRET=true` is set).
-7. Open the URL printed by setup, normally `https://oscar.local/` (for the OSCAR Viewer and **Users & Access** at `/users`) or `https://oscar.local/sensorhub/admin`. Sessions with **Keep me signed in until I log out** enabled stay signed in across browser restarts, server reboots, and `oscar upgrade` until explicit **Log Out** or administrator revocation; open **Users & Access (`/users`)** in OSCAR Viewer to add individual `Administrator`, `Operator`, or read-only `Viewer` accounts, bulk-enroll a CSV/Excel user list (`Bulk Enroll`) to generate ready-to-send startup text messages and 1-tap Passkey/Password setup QR codes (`/login/enroll?token=oscar_inv_...`, plus readable fallback codes for phone-free facilities), enroll offline WebAuthn / FIDO2 Passkeys or YubiKeys (changing your local OSCAR password is completely independent of any Octelium Zero-Trust tunnel password), or mint scoped Federation Service Tokens (`oscar_fed_...`) and click **Open Servers Page (Federation Token Mode)** (`/servers?auth=bearer`) on the monitoring/HQ viewer to connect remote nodes.
+7. Open the URL printed by setup, normally `https://oscar.local/` (for the OSCAR Viewer and **Users & Access** at `/users`) or `https://oscar.local/sensorhub/admin`. Sessions with **Keep me signed in until I log out** enabled stay signed in across browser restarts, server reboots, and `oscar upgrade` until explicit **Log Out** or administrator revocation; open **Users & Access (`/users`)** in OSCAR Viewer to add individual `Administrator`, `Operator`, or read-only `Viewer` accounts, bulk-enroll a CSV/Excel user list (`Bulk Enroll`) to generate ready-to-send startup text messages and 1-tap Passkey/Password setup QR codes (`/login/enroll?token=oscar_inv_...`, plus readable fallback codes for phone-free facilities), enroll offline WebAuthn / FIDO2 Passkeys or YubiKeys (local OSCAR accounts are completely independent of any remote Zero-Trust WireGuard tunnel), or mint scoped Federation Service Tokens (`oscar_fed_...`) and click **Open Servers Page (Federation Token Mode)** (`/servers?auth=bearer`) on the monitoring/HQ viewer to connect remote nodes.
    - **What LAN & local workstations need for Passkeys:** While PBKDF2 password sign-in works on both domain names and raw LAN IPs, browsers require **(a)** a domain name (such as `https://oscar.local`, or distinct per-node names like `https://gate-north.site.internal` and `https://gate-south.site.internal` when running multiple OSCAR servers on the same LAN) mapped in site router Local DNS or client `hosts` files, and **(b)** a trusted HTTPS certificate without bypassed certificate warnings (`certutil -addstore -f Root .\server.crt` on Windows, `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain server.crt` with an `<= 825`-day leaf/CA certificate on macOS, or `update-ca-certificates` + Chrome NSS `certutil -d sql:$HOME/.pki/nssdb` on Linux). If a Passkey-only installation is later moved to a new domain and no administrator remembers a local fallback password, run `sudo bash oscar.sh reset-admin-password` (Ubuntu) or `.\oscar.bat reset-admin-password` (Windows Administrator) on the host to set a local recovery password with zero downtime, sign in once, and enroll a new Passkey for the new domain (see `DEPLOYMENT.md` for bare-metal LUKS2, `sudo`, and SSH hardening).
    - **Optional self-hosted multi-site remote access & centralized SSO (`ORNL/oscar-federation-hub`):** If you want outbound-only HTTPS remote access across firewalled sites plus one place to add or remove users across all federated OSCAR portals (while keeping local offline Passkeys/passwords active on each site), deploy [`ORNL/oscar-federation-hub`](https://github.com/ORNL/oscar-federation-hub) on a central Linux VM (`./oscar-hub.sh init --domain hub.example.org --with-authentik`), register each OSCAR site (`./oscar-hub.sh add-site north-gate --with-trusted-headers`), attach the site's outbound connector (`sudo bash oscar-remote-access.sh configure --domain hub.example.org --service north-gate --token-file north-gate.token` on Ubuntu or `.\oscar-remote-access.ps1 configure` on Windows), and paste the printed OIDC / Trusted Tunnel values into **Users & Access -> Sign-In & SSO Policy**. See `DEPLOYMENT.md` (*Turnkey self-hosted federated remote access & SSO*) for the step-by-step walkthrough.
 
@@ -82,7 +82,7 @@ organization's behalf.
 
 For step-by-step instructions tailored to users unfamiliar with Ubuntu or OSCAR—including bootable USB links, **off-site hotel-room Wi-Fi/DHCP staging with 1-command static-IP on-site cutover**, **bare-metal air-gapped USB setup with zero internet and zero DHCP**, declarative `autoinstall`/Netplan/Ansible YAML files, and **discovering unknown camera/RPM IP addresses**—read [`UBUNTU_FIELD_SETUP_GUIDE.md`](../../docs/UBUNTU_FIELD_SETUP_GUIDE.md).
 
-1. Choose `oscar-4.0.0-ubuntu-x86_64-offline-full.zip` for air-gapped sites without internet (or slow hotel Wi-Fi), or `oscar-4.0.0.zip` when installing over fast internet.
+1. Choose `oscar-4.0.2-ubuntu-x86_64-offline-full.zip` for air-gapped sites without internet (or slow hotel Wi-Fi), or `oscar-4.0.2.zip` when installing over fast internet.
 2. Prepare the Ubuntu 24.04 or 26.04 LTS host (installs official Docker Engine + Compose v2 from bundled `.deb`s or APT, expands Ubuntu's default `100 GiB` LVM root volume if `--expand-lvm` is passed, masks sleep/suspend, disables automatic unattended-upgrade reboots, bounds offline boot-wait timeouts, and tunes socket buffers):
 
 ```sh
@@ -131,7 +131,7 @@ Every page and global tool in OSCAR Viewer pairs its text title with a consisten
 | **Runtime Extensions** | `/extensions` | **Puzzle-piece icon** | Hot-swappable OCR rules/models, `.pmtiles` maps, isotope libraries, CAs, policy packs, EML & Cargo UFF |
 | **Servers & Nodes** | `/servers` | **Cloud icon** | Local and federated remote OSCAR nodes (`oscar_fed_...` bearer or same-origin session) |
 | **Guided Walkthrough** | Top bar | **Graduation-cap icon** | Anytime read-only live refresher (`:443`) and 1-click `:8444` Practice Sandbox launcher |
-| **Help (`?`)** | Top bar | **Circled question-mark icon** | 4-language operator quick guide, glossary, 33 captioned videos, icon spotlights & Support Bundle export |
+| **Help (`?`)** | Top bar | **Circled question-mark icon** | 4-language operator quick guide, What's New, glossary, 34 captioned videos, icon spotlights & Support Bundle export |
 | **Settings** | Top bar | **Gear icon** | Language selector (`en`, `es`, `fr`, `el`), Light/Dark theme, and alarm audio preferences |
 
 ## Routine administration
@@ -248,9 +248,9 @@ replaces the selected backup's `VERIFIED` marker and normalizes permissions. It 
 one restorable. An optional live catalog update occurs only after deployment-volume ownership is
 proven.
 
-OSCAR 4.0.0 establishes the clean-start global baseline (`4.0.0 -> 4.x -> 5.x` continual in-place
+OSCAR 4.0.2 establishes the clean-start global baseline (`4.0.0 -> 4.x -> 5.x` continual in-place
 upgrades). Early pre-4.0 pilot installations (`3.5`–`3.12`) perform a fresh `oscar init` installation
-onto OSCAR 4.0.0 so PostgreSQL 19.0 + PostGIS 3.7.0 initializes with native versioned
+onto OSCAR 4.0.2 so PostgreSQL 19.0 + PostGIS 3.7.0 initializes with native versioned
 `PGDATA=/var/lib/postgresql/19/docker`, `--data-checksums`, zero anonymous Docker volumes, and the
 full single-pass `PARQUET_PRIMARY` storage profile. Preserve and separately archive any pre-4.0 pilot
 history that local policy requires.

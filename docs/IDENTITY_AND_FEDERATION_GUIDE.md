@@ -1,9 +1,9 @@
-# OSCAR 4.0.0 Identity, Offline Passkeys, SSO & Multi-Node Federation Guide
+# OSCAR 4.0.2 Identity, Offline Passkeys, SSO & Multi-Node Federation Guide
 
-OSCAR 4.0.0 manages operator identities, offline phishing-resistant WebAuthn Passkeys, optional enterprise or self-hosted SSO, and multi-site data federation directly from **Users & Access (`/users`)** and **Servers (`/servers`)** — with zero external internet dependency for local operations.
+OSCAR 4.0.2 manages operator identities, offline phishing-resistant WebAuthn Passkeys, optional enterprise or self-hosted SSO, and multi-site data federation directly from **Users & Access (`/users`)** and **Servers (`/servers`)** — with zero external internet dependency for local operations.
 
 > **Companion References:**
-> - **Video Walkthroughs:** Watch [Module 19 — User Accounts, Roles, Passkeys & Access Management](https://github.com/ORNL/oscar-video-guides/blob/main/videos/19-viewer-users-passkeys-and-access.mp4), [Module 20 — Multi-Node Federation, Vehicle Search & Reports](https://github.com/ORNL/oscar-video-guides/blob/main/videos/20-multi-node-federation-vehicle-search-and-report.mp4), and [Module 21 — Federated SSO, Passkey Onboarding & Revocation](https://github.com/ORNL/oscar-video-guides/blob/main/videos/21-federated-sso-passkey-onboarding-and-revocation.mp4) in [VIDEO_GUIDES.md](VIDEO_GUIDES.md).
+> - **Video Walkthroughs:** Watch [Module 19 — User Accounts, Roles, Passkeys & Access Management](https://github.com/ORNL/oscar-video-guides/blob/main/videos/19-viewer-users-passkeys-and-access.mp4), [Module 20 — Multi-Node Federation, Vehicle Search & Reports](https://github.com/ORNL/oscar-video-guides/blob/main/videos/20-multi-node-federation-vehicle-search-and-report.mp4), [Module 21 — Federated SSO, Passkey Onboarding & Revocation](https://github.com/ORNL/oscar-video-guides/blob/main/videos/21-federated-sso-passkey-onboarding-and-revocation.mp4), and [Module 35 — Deploy, Connect & Patch the Zero-Trust Federation Hub](https://github.com/ORNL/oscar-video-guides/blob/main/videos/35-federation-hub-setup-site-connect-and-patching.mp4) in [VIDEO_GUIDES.md](VIDEO_GUIDES.md).
 > - **Host CLI & OpenSSL Reference:** See [Administrator Guide — Authentication, Passkeys, SSO & Host Hardening](../dist/release/DEPLOYMENT.md#authentication-offline-passkeys-persistent-sessions-sso--remote-access-tunnel) and [`ORNL/oscar-federation-hub`](https://github.com/ORNL/oscar-federation-hub).
 
 ---
@@ -22,7 +22,7 @@ Open **Users & Access (`/users`)** in OSCAR Viewer. Administrators see six tabs:
 
 ### 1.2 Persistent Console Sessions vs. Timed Shift Kiosks
 
-Fresh OSCAR 4.0.0 deployments default to **"Stay Signed In Until Logout"** (`idleTimeoutSeconds = 0`, `absoluteTimeoutSeconds = 0`, `persistSessions = true`, `allowKeepSignedIn = true`, `persistentCookieMaxAgeSeconds = 31536000`) so unattended 24/7 gatehouse wallboards survive browser restarts, host reboots, and `oscar upgrade` without forcing repeated sign-ins.
+Fresh OSCAR 4.0.2 deployments default to **"Stay Signed In Until Logout"** (`idleTimeoutSeconds = 0`, `absoluteTimeoutSeconds = 0`, `persistSessions = true`, `allowKeepSignedIn = true`, `persistentCookieMaxAgeSeconds = 31536000`) so unattended 24/7 gatehouse wallboards survive browser restarts, host reboots, and `oscar upgrade` without forcing repeated sign-ins.
 
 - Only **SHA-256 digests** of active `OSCAR_SESSION` cookies are written to `/var/lib/oscar/.moduledata/oscar-identity.json` (`0600`) — never plaintext session tokens.
 - For **shared shift kiosks** where operators rotate at the same keyboard, open **Users & Access -> Sign-In & SSO Policy** and set explicit timeouts (for example `1800 s` idle / `28800 s` absolute) or disable **Allow Keep Me Signed In**.
@@ -67,7 +67,7 @@ Browsers enforce two strict security requirements before exposing WebAuthn (`nav
      - **Windows (elevated PowerShell):** `certutil -addstore -f Root .\oscar-lan-root-ca.crt`
      - **Ubuntu / Linux:** copy to `/usr/local/share/ca-certificates/oscar-site.crt`, run `sudo update-ca-certificates`, and for Chromium/Chrome NSS trust run `certutil -d "sql:$HOME/.pki/nssdb" -A -t "CT,C,C" -n "OSCAR Site" -i ./oscar-lan-root-ca.crt` (`libnss3-tools`).
      - **macOS:** `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ./oscar-lan-root-ca.crt`
-     - **Android (11–16):** Transfer `oscar-lan-root-ca.crt` (`CA:TRUE`) to **Downloads**, open **Settings -> Security & privacy -> More security & privacy -> Encryption & credentials -> Install a certificate -> CA certificate** (Samsung: **Install from device storage -> CA certificate**), tap **Install anyway**, select `oscar-lan-root-ca.crt`, and restart Chrome.
+     - **Android (11–17 / Pixel & Samsung):** Download `oscar-ca-certificate.crt` (`CA:TRUE`) from **Users & Access** (`/users`) or **Help (`?`) → Manual & Video Guides** to **Downloads**, open **Settings → Security & privacy → Other settings** (on Android 17 / Pixel) **→ More security & privacy → Security → Encryption & credentials → Install a certificate → CA certificate** (Samsung: **Security and privacy → More security settings → Install from device storage → CA certificate**), tap **Install anyway**, unlock, and select the `.crt` file. **Mandatory step:** open **Settings → Apps → Chrome → Force stop**, reopen OSCAR in a new tab, and confirm the address-bar warning icon (`⚠️`) is gone before adding a Passkey.
    - See [Administrator Guide — Enabling Local and LAN WebAuthn Passkeys](../dist/release/DEPLOYMENT.md#enabling-local-and-lan-webauthn-passkeys-multi-node-hostnames-dnshosts--tls-trust) for the complete `openssl` site Root CA command block and zero-data-loss hostname rename steps.
 
 > **Multi-URL Passkey Tip:** Because WebAuthn binds each Passkey to its domain (`rpId`), a Passkey registered on a local LAN URL (`https://portal-north.lan`) signs in across the LAN, while connecting remotely over a Zero-Trust tunnel domain (`https://north-gate.hub.example.org`) simply prompts the user once to click **Add a Passkey or Security Key** on that tunnel URL under the same OSCAR account.
@@ -76,7 +76,7 @@ Browsers enforce two strict security requirements before exposing WebAuthn (`nav
 
 ## 4. Enterprise OIDC SSO & Turnkey Self-Hosted Federation Hub
 
-Open **Users & Access -> Sign-In & SSO Policy** to connect OSCAR to an existing enterprise IdP (Entra ID, Okta, Keycloak) or the turnkey self-hosted **[`ORNL/oscar-federation-hub`](https://github.com/ORNL/oscar-federation-hub)** (Octelium Zero-Trust tunnel + Authentik browser SSO console).
+Open **Users & Access -> Sign-In & SSO Policy** to connect OSCAR to an existing enterprise IdP (Entra ID, Okta, Keycloak) or the turnkey self-hosted **[`ORNL/oscar-federation-hub`](https://github.com/ORNL/oscar-federation-hub)** (Headscale WireGuard mesh + Caddy automatic HTTPS + Authentik SSO on Docker Compose).
 
 ### 4.1 Corporate / Authentik OIDC + PKCE Settings (`BasicSessionConfig`)
 
@@ -89,18 +89,21 @@ Open **Users & Access -> Sign-In & SSO Policy** to connect OSCAR to an existing 
 | **OIDC Scopes (`oidcScopes`)** | `openid profile email groups` | Space-delimited scopes requested on login. |
 | **Admin / Operator / Default Role Mapping** | `oscar-admins` / `oscar-operators` / `viewer` | Maps IdP `groups` claims cleanly to OSCAR `Administrator`, `Operator`, or fallback `Viewer` (`oidcDefaultRole`). |
 | **OIDC Custom CA Certificate Path (`oidcTrustedCaCertificatePath`)** | *(blank)* | Optional mounted PEM file or directory of private-CA `.crt`/`.pem` roots for internal PKI IdPs (in addition to certs managed in **Extensions -> Trusted Certificates**). |
-| **External SSO Admin Console URL (`externalIdentityConsoleUrl`)** | `https://auth.hub.example.org/if/admin/` | Adds a 1-click **Open Federated User Console** shortcut at the top of **Users & Roles**. |
+| **Federation Hub / External SSO Console URL (`externalIdentityConsoleUrl`)** | `https://hub.example.org/` | Adds 1-click **Open Federation Hub Console** shortcuts on **Users & Roles** (`#users`) and **System Update** (`#updates`, `#sites`, `#users`) to manage sites, Passkey invites, backups, and breaking-change-safe Hub updates in the browser with zero Hub secrets stored on the OSCAR server. Leave blank for 100% offline/air-gapped deployments. |
 
-### 4.2 Zero-Click Octelium Tunnel Header SSO & Offline Local Coexistence
+### 4.2 Zero-Click Authentik Forward-Auth Tunnel SSO & Offline Local Coexistence
 
-Sites connected via `oscar-remote-access.sh` / `oscar-remote-access.ps1` to an Octelium Zero-Trust hub (`ORNL/oscar-federation-hub`) can optionally enable **Trusted Tunnel SSO** (`trustedTunnelSsoEnabled = true`):
+Sites connected via `oscar.sh remote-access enable` / `oscar.bat remote-access enable` to the self-hosted Federation Hub (`ORNL/oscar-federation-hub`) can enable **Trusted Tunnel SSO** (`trustedTunnelSsoEnabled = true`):
 
-- Verifies `X-Octelium-User` and optional `X-Octelium-Groups` **only** when accompanied by the configured `>= 16`-character `X-Oscar-Tunnel-Secret` header (`trustedTunnelSharedSecret`) injected by the local tunnel sidecar.
+- Verifies `X-Authentik-Username` and `X-Authentik-Groups` (pipe-, comma-, semicolon-, or JSON-delimited) **only** when accompanied by the configured `>= 16`-character `X-Oscar-Tunnel-Secret` header (`trustedTunnelSharedSecret`) injected by Caddy after Authentik forward-auth verification.
 - Maps `oscar-admins` -> `Administrator`, `oscar-operators` -> `Operator`, and optionally auto-provisions unrecognized tunnel identities as read-only `Viewer` (`trustedTunnelAutoProvisionViewer`).
-- **Two strict operational safety guarantees:**
-  1. **Local accounts are never overwritten:** Central `oidc` and `tunnel` profiles never overwrite `authSource = "local"` accounts, so local Passkeys and PBKDF2 passwords continue working uninterrupted on the LAN whenever WAN connectivity drops.
-  2. **Tunnel uptime is independent of human passwords:** `oscar-tunnel` authenticates to the Hub with its own workload ServiceAccount token (`$STORAGE_ROOT/remote-access/octelium-token.txt`); resetting a user's OSCAR password never interrupts remote tunnel connectivity, and `oscar upgrade` automatically keeps `oscar-tunnel:${OSCAR_VERSION}` rebuilt and synced.
-- **Zero-Trust Remote Practice Sandbox (`https://<site>-sandbox.<hub>`):** The same single outbound `oscar-tunnel` sidecar automatically exposes each site's ephemeral `:8444` Practice Sandbox over standard HTTPS `:443` with shared parent-domain Passkeys and SSO while keeping `/sensorhub/admin` blocked on the operational `<site>.<hub>` endpoint (see [Training Sandbox Guide](TRAINING_SANDBOX_GUIDE.md)).
+- **Instant revocation at Caddy:** Disabling or deleting a user (or removing their OSCAR group) in Authentik immediately cuts off remote access across all federated OSCAR sites and Practice Sandboxes on the next request.
+- **Three Supported Deployment Topologies & Offline Passkey Continuity:**
+  1. **100% Local Air-Gapped / Offline:** Deploy OSCAR standalone (`compose.yaml` only, zero Hub or WAN required). Local accounts, offline WebAuthn Passkeys, Bulk QR Onboarding, USB NVMe Backups, and Offline `.zip` System Updates all operate locally.
+  2. **Multi-Node Data Federation (LAN or WAN):** Link OSCAR servers via scoped `oscar_fed_*` Bearer tokens independently of whether a Remote Access Hub is deployed.
+  3. **Optional Zero-Trust Remote Access + Offline Fail-Safe:** Central `oidc` and `tunnel` profiles never overwrite `authSource = "local"` accounts, and `/login` plus local Passkey verification (`WebAuthnCodec.verifyAssertion`) never contact Authentik or the Hub. If the Federation Hub or WAN goes offline, local operators continue signing in immediately at their local LAN URL (`https://oscar.local/login`) using their locally enrolled Passkeys or passwords.
+  2. **Tunnel uptime is independent of human passwords:** `oscar-tunnel` maintains its own persistent WireGuard node state (`$STORAGE_ROOT/remote-access/state/`) inside an unprivileged userspace container; resetting a user's OSCAR password never interrupts remote tunnel connectivity, and `oscar upgrade` automatically keeps `oscar-tunnel:${OSCAR_VERSION}` rebuilt and synced.
+- **Zero-Trust Remote Practice Sandbox (`https://<site>-sandbox.<hub>`):** The same single outbound `oscar-tunnel` WireGuard node automatically exposes each site's ephemeral `:8444` Practice Sandbox over standard HTTPS `:443` with shared parent-domain Passkeys and Authentik SSO (see [Training Sandbox Guide](TRAINING_SANDBOX_GUIDE.md)).
 
 ---
 

@@ -14,6 +14,7 @@ script_dir=$(CDPATH= cd -P -- "$script_parent" && pwd -P)
 sandbox_project=${OSCAR_SANDBOX_PROJECT_NAME:-oscar-sandbox}
 runtime_dir=${OSCAR_SANDBOX_RUNTIME_DIR:-/run/oscar-sandbox}
 prod_state_volume=${OSCAR_STATE_VOLUME:-oscar_oscar_state}
+sandbox_state_volume=${OSCAR_SANDBOX_STATE_VOLUME:-oscar_sandbox_state}
 systemd_dir=${OSCAR_SANDBOX_SYSTEMD_DIR:-/etc/systemd/system}
 min_avail_ram_mib=${OSCAR_SANDBOX_MIN_RAM_MIB:-3584}
 
@@ -78,6 +79,22 @@ resolve_control_dir() {
     return 1
 }
 
+resolve_sandbox_control_dir() {
+    if [[ -n ${OSCAR_SANDBOX_LOCAL_CONTROL_DIR:-} ]]; then
+        printf '%s' "$OSCAR_SANDBOX_LOCAL_CONTROL_DIR"
+        return 0
+    fi
+    if command -v docker >/dev/null 2>&1 && docker volume inspect "$sandbox_state_volume" >/dev/null 2>&1; then
+        local mp
+        mp=$(docker volume inspect --format '{{.Mountpoint}}' "$sandbox_state_volume" 2>/dev/null || true)
+        if [[ -n $mp && -d $mp ]]; then
+            printf '%s/.moduledata/sandbox-control' "$mp"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 is_sandbox_running() {
     command -v docker >/dev/null 2>&1 || return 1
     local running
@@ -94,7 +111,7 @@ is_bridge_enabled() {
     return 1
 }
 
-resolve_octelium_env() {
+resolve_tunnel_env() {
     local archive_dir storage_root parent
     archive_dir=$(env_value OSCAR_ARCHIVE_DIR '')
     if [[ -n $archive_dir && $archive_dir == /* ]]; then
@@ -103,32 +120,196 @@ resolve_octelium_env() {
         parent=$(CDPATH= cd -P -- "$script_dir/.." && pwd -P)
         storage_root="$parent/oscar-storage"
     fi
-    printf '%s/remote-access/octelium.env' "$storage_root"
+    printf '%s/remote-access/tunnel.env' "$storage_root"
 }
 
 resolve_remote_sandbox_info() {
     oct_domain=""
     oct_sandbox_url=""
-    local oct_env oct_enabled oct_service
-    oct_env=$(resolve_octelium_env)
-    [[ -f $oct_env ]] || return 0
-    oct_enabled=$(env_value OCTELIUM_ENABLED 'false' "$oct_env")
-    [[ ${oct_enabled,,} == "true" ]] || return 0
-    oct_domain=$(env_value OCTELIUM_DOMAIN '' "$oct_env")
-    oct_service=$(env_value OCTELIUM_SERVICE '' "$oct_env")
-    if [[ -n $oct_domain && -n $oct_service ]]; then
-        oct_sandbox_url="https://${oct_service}-sandbox.${oct_domain}"
+    local tunnel_env tunnel_enabled tunnel_service
+    tunnel_env=$(resolve_tunnel_env)
+    [[ -f $tunnel_env ]] || return 0
+    tunnel_enabled=$(env_value TUNNEL_ENABLED 'false' "$tunnel_env")
+    [[ ${tunnel_enabled,,} == "true" ]] || return 0
+    oct_domain=$(env_value TUNNEL_DOMAIN '' "$tunnel_env")
+    tunnel_service=$(env_value TUNNEL_SERVICE '' "$tunnel_env")
+    if [[ -n $oct_domain && -n $tunnel_service ]]; then
+        oct_sandbox_url="https://${tunnel_service}-sandbox.${oct_domain}"
     fi
+}
+
+sandbox_lock_dir() {
+    if [[ -n ${OSCAR_SANDBOX_LOCK_DIR:-} ]]; then
+        printf '%s' "$OSCAR_SANDBOX_LOCK_DIR"
+    elif [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        printf '/run/lock/oscar-sandbox'
+    else
+        printf '%s/oscar-sandbox-lock-%s' "${TMPDIR:-/tmp}" "${EUID:-$(id -u)}"
+    fi
+}
+
+sandbox_bridge_helper() {
+    local op=$1
+    shift
+    python3 -c '
+import errno
+import os
+import secrets
+import stat
+import sys
+
+op = sys.argv[1]
+CONTAINER_UID = 10001
+CONTAINER_GID = 10001
+MAX_JSON_BYTES = 131072
+
+
+def split_anchor(path_str: str):
+    norm = os.path.normpath(os.path.abspath(path_str))
+    marker = "/_data/"
+    idx = norm.find(marker)
+    if idx != -1:
+        anchor = norm[: idx + len("/_data")]
+        rel = norm[idx + len(marker) :]
+        parts = [p for p in rel.split("/") if p]
+        return anchor, parts
+    parent = os.path.dirname(norm)
+    base = os.path.basename(norm)
+    return parent, ([base] if base else [])
+
+
+def open_safe_dir(path_str: str, create: bool = False, mode: int = 0o700) -> int:
+    anchor, parts = split_anchor(path_str)
+    if not os.path.isdir(anchor):
+        if create:
+            os.makedirs(anchor, mode=0o755, exist_ok=True)
+        else:
+            raise FileNotFoundError(anchor)
+    cur_fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts:
+            if part in ("", ".", "..") or "/" in part:
+                raise ValueError(f"Unsafe directory segment: {part}")
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                os.fchmod(next_fd, mode)
+                if os.geteuid() == 0:
+                    os.fchown(next_fd, CONTAINER_UID, CONTAINER_GID)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def assert_leaf(name: str):
+    if not name or "/" in name or "\\" in name or name in (".", "..") or "\x00" in name:
+        raise ValueError(f"Unsafe filename: {name}")
+
+
+if op == "ensure-dir":
+    for target in sys.argv[2:]:
+        dfd = open_safe_dir(target, create=True, mode=0o700)
+        os.close(dfd)
+
+elif op == "write-file":
+    ctrl_dir, filename = sys.argv[2], sys.argv[3]
+    mode = int(sys.argv[4], 8) if len(sys.argv) > 4 else 0o600
+    assert_leaf(filename)
+    payload = sys.stdin.buffer.read()
+    dfd = open_safe_dir(ctrl_dir, create=True, mode=0o700)
+    tmp_name = f".host-tmp-{secrets.token_hex(16)}"
+    fd = -1
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        os.write(fd, payload)
+        os.fsync(fd)
+        os.fchmod(fd, mode)
+        if os.geteuid() == 0:
+            os.fchown(fd, CONTAINER_UID, CONTAINER_GID)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, filename, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except Exception:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=dfd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dfd)
+
+elif op == "pop-request":
+    ctrl_dir, filename = sys.argv[2], sys.argv[3]
+    assert_leaf(filename)
+    try:
+        dfd = open_safe_dir(ctrl_dir, create=False)
+    except FileNotFoundError:
+        sys.exit(2)
+    claimed = f".claimed-{secrets.token_hex(12)}"
+    try:
+        try:
+            os.rename(filename, claimed, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except FileNotFoundError:
+            sys.exit(2)
+        try:
+            fd = os.open(claimed, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_JSON_BYTES:
+                    sys.exit(3)
+                data = os.read(fd, MAX_JSON_BYTES + 1)
+                if len(data) > MAX_JSON_BYTES:
+                    sys.exit(3)
+                sys.stdout.buffer.write(data)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                sys.exit(3)
+            raise
+        finally:
+            try:
+                os.unlink(claimed, dir_fd=dfd)
+            except OSError:
+                pass
+    finally:
+        os.close(dfd)
+else:
+    raise ValueError(f"Unknown sandbox bridge helper op: {op}")
+' "$op" "$@"
+}
+
+write_status_file_to_dir() {
+    local target_dir=$1 payload=$2
+    [[ -n $target_dir ]] || return 0
+    printf '%s\n' "$payload" | sandbox_bridge_helper write-file "$target_dir" status.json 0600
 }
 
 write_bridge_status() {
     local job_id=${1:-} job_action=${2:-} job_state=${3:-} job_msg=${4:-}
-    local ctrl_dir
+    local ctrl_dir sandbox_ctrl_dir=""
     ctrl_dir=$(resolve_control_dir || true)
-    [[ -n $ctrl_dir ]] || return 0
-    install -d -m 0700 -o 10001 -g 10001 "$ctrl_dir" 2>/dev/null || install -d -m 0700 "$ctrl_dir"
+    if is_sandbox_running; then
+        sandbox_ctrl_dir=$(resolve_sandbox_control_dir || true)
+    fi
+    [[ -n $ctrl_dir || -n $sandbox_ctrl_dir ]] || return 0
 
-    local agent_active=false running=false port=8444 ttl=120 expires="" ram_mib oct_domain="" oct_sandbox_url=""
+    local agent_active=false running=false port=8444 ttl=120 expires="" exp_epoch="" ram_mib oct_domain="" oct_sandbox_url=""
     is_bridge_enabled && agent_active=true
     is_sandbox_running && running=true
     if [[ -f "$runtime_dir/sandbox.meta" ]]; then
@@ -136,11 +317,14 @@ write_bridge_status() {
         ttl=$(env_value TTL_MINUTES 120 "$runtime_dir/sandbox.meta")
         expires=$(env_value EXPIRES_AT '' "$runtime_dir/sandbox.meta")
     fi
+    if [[ $running == true ]]; then
+        exp_epoch=$(sandbox_expiry_epoch || true)
+    fi
     ram_mib=$(available_ram_mib)
     resolve_remote_sandbox_info
 
-    local tmp="$ctrl_dir/status.json.tmp.$$"
-    {
+    local payload
+    payload=$(
         printf '{\n'
         printf '  "agentActive": %s,\n' "$agent_active"
         printf '  "sandboxRunning": %s,\n' "$running"
@@ -156,15 +340,21 @@ write_bridge_status() {
         if [[ -n $expires ]]; then
             printf ',\n  "expiresAt": "%s"' "$(json_escape "$expires")"
         fi
+        if [[ $exp_epoch =~ ^[0-9]+$ ]]; then
+            printf ',\n  "expiresEpochSeconds": %s' "$exp_epoch"
+        fi
         if [[ -n $job_id ]]; then
             printf ',\n  "activeJob": {"requestId": "%s", "action": "%s", "state": "%s", "message": "%s"}' \
                 "$(json_escape "$job_id")" "$(json_escape "$job_action")" "$(json_escape "$job_state")" "$(json_escape "$job_msg")"
         fi
-        printf '\n}\n'
-    } >"$tmp"
-    chown 10001:10001 "$tmp" 2>/dev/null || true
-    chmod 0600 "$tmp"
-    mv -f -- "$tmp" "$ctrl_dir/status.json"
+        printf '\n}'
+    )
+    if [[ -n $ctrl_dir ]]; then
+        write_status_file_to_dir "$ctrl_dir" "$payload" || true
+    fi
+    if [[ -n $sandbox_ctrl_dir && "$sandbox_ctrl_dir" != "$ctrl_dir" ]]; then
+        write_status_file_to_dir "$sandbox_ctrl_dir" "$payload" || true
+    fi
 }
 
 sandbox_compose() {
@@ -201,6 +391,11 @@ sandbox_now_epoch() {
 sandbox_expiry_epoch() {
     local started="" ttl="" expires="" exp_epoch=""
     if [[ -f "$runtime_dir/sandbox.meta" ]]; then
+        exp_epoch=$(env_value EXPIRES_EPOCH '' "$runtime_dir/sandbox.meta")
+        if [[ $exp_epoch =~ ^[0-9]+$ ]] && ((exp_epoch > 0)); then
+            printf '%s' "$exp_epoch"
+            return 0
+        fi
         started=$(env_value STARTED_EPOCH '' "$runtime_dir/sandbox.meta")
         ttl=$(env_value TTL_MINUTES '' "$runtime_dir/sandbox.meta")
         expires=$(env_value EXPIRES_AT '' "$runtime_dir/sandbox.meta")
@@ -312,20 +507,33 @@ prepare_sandbox_secrets_and_tls() {
     fi
     chmod 0444 "$runtime_dir/secrets/oscar-admin-password.txt" "$runtime_dir/secrets/oscar-db-password.txt" "$runtime_dir/secrets/postgres-bootstrap-password.txt"
 
-    if [[ -f "$script_dir/tls/server.crt" && -f "$script_dir/tls/server.key" ]]; then
-        cp -f -- "$script_dir/tls/server.crt" "$runtime_dir/tls/certificate.pem"
-        cp -f -- "$script_dir/tls/server.key" "$runtime_dir/tls/private-key.pem"
-    elif [[ -f "$script_dir/tls/certificate.pem" && -f "$script_dir/tls/private-key.pem" ]]; then
-        cp -f -- "$script_dir/tls/certificate.pem" "$runtime_dir/tls/certificate.pem"
-        cp -f -- "$script_dir/tls/private-key.pem" "$runtime_dir/tls/private-key.pem"
+    # H-9: Always generate a fresh ephemeral self-signed TLS keypair for the
+    # disposable Training Sandbox; NEVER copy production tls/server.key into it.
+    local host_cn san_list ver_tls
+    host_cn=$(env_value OSCAR_HOSTNAME "$(hostname -f 2>/dev/null || hostname || echo localhost)")
+    host_cn=$(printf '%s' "$host_cn" | tr -cd 'A-Za-z0-9._:-')
+    [[ -n $host_cn ]] || host_cn="localhost"
+    if [[ $host_cn =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || $host_cn == *:* ]]; then
+        san_list="IP:${host_cn},DNS:localhost,IP:127.0.0.1"
     else
-        local host_cn
-        host_cn=$(env_value OSCAR_HOSTNAME "$(hostname -f 2>/dev/null || hostname || echo localhost)")
+        san_list="DNS:${host_cn},DNS:localhost,IP:127.0.0.1"
+    fi
+    if command -v openssl >/dev/null 2>&1; then
         openssl req -x509 -newkey rsa:2048 -sha256 -days 7 -nodes \
             -subj "/CN=${host_cn}" \
-            -addext "subjectAltName=DNS:${host_cn},DNS:oscar.local,DNS:localhost,IP:127.0.0.1" \
+            -addext "subjectAltName=${san_list}" \
             -keyout "$runtime_dir/tls/private-key.pem" \
             -out "$runtime_dir/tls/certificate.pem" >/dev/null 2>&1
+    else
+        ver_tls=$(oscar_version)
+        docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir / --user 0:0 \
+            -v "$runtime_dir/tls:/out" --entrypoint openssl "oscar:${ver_tls}" \
+            req -x509 -newkey rsa:2048 -sha256 -days 7 -nodes \
+            -subj "/CN=${host_cn}" \
+            -addext "subjectAltName=${san_list}" \
+            -keyout /out/private-key.pem \
+            -out /out/certificate.pem >/dev/null 2>&1
     fi
     chmod 0444 "$runtime_dir/tls/certificate.pem" "$runtime_dir/tls/private-key.pem"
 }
@@ -404,6 +612,7 @@ do_start() {
 HTTPS_PORT=$port
 TTL_MINUTES=$ttl
 STARTED_EPOCH=$now_epoch
+EXPIRES_EPOCH=$exp_epoch
 EXPIRES_AT=$exp_iso
 INITIAL_TRACK=$track
 EOF
@@ -445,8 +654,69 @@ OSCAR ${ver} — Hands-On Training Sandbox & Guided Academy ACTIVE
   Isolation:        ZERO mounts to oscar_postgres_data, oscar_oscar_state,
                     or Parquet archive (archive.enabled = false)
   Stop & Flush:     sudo bash oscar.sh sandbox stop
+  Extend Session:   sudo bash oscar.sh sandbox extend --minutes 120
 ========================================================================
 EOF
+}
+
+do_extend() {
+    local add_minutes=120
+    while (($#)); do
+        case "$1" in
+            --minutes)
+                (($# >= 2)) || fail 'Missing value for --minutes'
+                add_minutes=$2
+                shift 2
+                ;;
+            *)
+                fail "Unknown sandbox extend argument: $1"
+                ;;
+        esac
+    done
+    [[ $add_minutes =~ ^[0-9]+$ ]] && ((add_minutes >= 15 && add_minutes <= 240)) || \
+        fail 'Extend duration must be between 15 and 240 minutes.'
+    is_sandbox_running || fail 'Training Sandbox is not currently running.'
+
+    local now_epoch cur_exp base_exp new_exp max_exp started_epoch port track new_ttl new_exp_iso rem_min
+    now_epoch=$(sandbox_now_epoch)
+    cur_exp=$(sandbox_expiry_epoch || printf '%s' "$now_epoch")
+    base_exp=$cur_exp
+    ((base_exp < now_epoch)) && base_exp=$now_epoch
+    new_exp=$((base_exp + add_minutes * 60))
+    max_exp=$((now_epoch + 480 * 60))
+    ((new_exp > max_exp)) && new_exp=$max_exp
+
+    port=8444
+    started_epoch=$now_epoch
+    track="operator"
+    if [[ -f "$runtime_dir/sandbox.meta" ]]; then
+        port=$(env_value HTTPS_PORT 8444 "$runtime_dir/sandbox.meta")
+        started_epoch=$(env_value STARTED_EPOCH "$now_epoch" "$runtime_dir/sandbox.meta")
+        track=$(env_value INITIAL_TRACK "operator" "$runtime_dir/sandbox.meta")
+    fi
+    [[ $started_epoch =~ ^[0-9]+$ ]] || started_epoch=$now_epoch
+    new_ttl=$(( (new_exp - started_epoch + 59) / 60 ))
+    ((new_ttl < 15)) && new_ttl=15
+    new_exp_iso=$(date -u -d "@${new_exp}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '')
+    rem_min=$(( (new_exp - now_epoch + 59) / 60 ))
+    ((rem_min < 1)) && rem_min=1
+
+    install -d -m 0700 "$runtime_dir"
+    local tmp_meta="$runtime_dir/sandbox.meta.tmp.$$"
+    cat >"$tmp_meta" <<EOF
+HTTPS_PORT=$port
+TTL_MINUTES=$new_ttl
+STARTED_EPOCH=$started_epoch
+EXPIRES_EPOCH=$new_exp
+EXPIRES_AT=$new_exp_iso
+INITIAL_TRACK=$track
+EOF
+    chmod 0600 "$tmp_meta"
+    mv -f -- "$tmp_meta" "$runtime_dir/sandbox.meta"
+
+    schedule_expiry_timer "$new_ttl" "$new_exp"
+    write_bridge_status "" "extend" "COMPLETED" "Extended Training Sandbox session (+${add_minutes} min; ${rem_min} min remaining, expires ${new_exp_iso:-auto}, max 8h cap)."
+    printf 'Extended Training Sandbox session: %s minutes remaining (expires %s, max 8h cap).\n' "$rem_min" "${new_exp_iso:-auto}"
 }
 
 do_status() {
@@ -483,7 +753,7 @@ enable_ui_bridge() {
     local ctrl_dir
     ctrl_dir=$(resolve_control_dir || true)
     if [[ -n $ctrl_dir ]]; then
-        install -d -m 0700 -o 10001 -g 10001 "$ctrl_dir" 2>/dev/null || install -d -m 0700 "$ctrl_dir"
+        sandbox_bridge_helper ensure-dir "$ctrl_dir"
     fi
     cat >"$systemd_dir/oscar-sandbox-agent.service" <<EOF
 [Unit]
@@ -495,18 +765,33 @@ Type=oneshot
 ExecStart=/bin/bash "$script_dir/oscar-sandbox.sh" poll-bridge
 EOF
     if [[ -n $ctrl_dir ]]; then
-        cat >"$systemd_dir/oscar-sandbox-agent.path" <<EOF
+        local sb_req_path=""
+        if [[ $ctrl_dir == *"/${prod_state_volume}/_data/.moduledata/sandbox-control" ]]; then
+            local vol_root="${ctrl_dir%/${prod_state_volume}/_data/.moduledata/sandbox-control}"
+            sb_req_path="${vol_root}/${sandbox_state_volume}/_data/.moduledata/sandbox-control/request.json"
+        fi
+        {
+            cat <<EOF
 [Unit]
 Description=Watch OSCAR Training Sandbox UI Launch Queue
 
 [Path]
 PathExists=$ctrl_dir/request.json
 PathChanged=$ctrl_dir/request.json
+EOF
+            if [[ -n $sb_req_path ]]; then
+                cat <<EOF
+PathExists=$sb_req_path
+PathChanged=$sb_req_path
+EOF
+            fi
+            cat <<'EOF'
 Unit=oscar-sandbox-agent.service
 
 [Install]
 WantedBy=multi-user.target
 EOF
+        } >"$systemd_dir/oscar-sandbox-agent.path"
     fi
     cat >"$systemd_dir/oscar-sandbox-agent.timer" <<EOF
 [Unit]
@@ -557,12 +842,40 @@ disable_ui_bridge() {
 }
 
 poll_bridge() {
-    local ctrl_dir
+    local ctrl_dir sandbox_ctrl_dir=""
     ctrl_dir=$(resolve_control_dir || true)
-    [[ -n $ctrl_dir ]] || return 0
-    local lock_file="$ctrl_dir/.active-job.lock"
-    local req_file="$ctrl_dir/request.json"
-    if [[ ! -f $req_file ]]; then
+    if is_sandbox_running; then
+        sandbox_ctrl_dir=$(resolve_sandbox_control_dir || true)
+    fi
+    [[ -n $ctrl_dir || -n $sandbox_ctrl_dir ]] || return 0
+    local lock_dir lock_file
+    lock_dir=$(sandbox_lock_dir)
+    install -d -m 0700 "$lock_dir"
+    lock_file="$lock_dir/.active-job.lock"
+
+    local raw="" req_source="prod" pop_rc=2
+    if [[ -n $ctrl_dir ]]; then
+        pop_rc=0
+        raw=$(sandbox_bridge_helper pop-request "$ctrl_dir" request.json 2>/dev/null) || pop_rc=$?
+        if ((pop_rc == 0)); then
+            req_source="prod"
+        elif ((pop_rc != 2)); then
+            write_bridge_status "" "poll-bridge" "FAILED" "Rejected unsafe or symlinked sandbox request."
+            return 0
+        fi
+    fi
+    if ((pop_rc == 2)) && [[ -n $sandbox_ctrl_dir && "$sandbox_ctrl_dir" != "$ctrl_dir" ]]; then
+        pop_rc=0
+        raw=$(sandbox_bridge_helper pop-request "$sandbox_ctrl_dir" request.json 2>/dev/null) || pop_rc=$?
+        if ((pop_rc == 0)); then
+            req_source="sandbox"
+        elif ((pop_rc != 2)); then
+            write_bridge_status "" "poll-bridge" "FAILED" "Rejected unsafe or symlinked sandbox request."
+            return 0
+        fi
+    fi
+
+    if ((pop_rc == 2)); then
         if [[ -f $lock_file ]]; then
             local lock_age=$(( $(date +%s) - $(stat -c %Y "$lock_file" 2>/dev/null || echo 0) ))
             if (( lock_age >= 0 && lock_age < 180 )); then
@@ -575,19 +888,48 @@ poll_bridge() {
         fi
         return 0
     fi
-    local processing="$ctrl_dir/request.processing.$$"
-    mv -f -- "$req_file" "$processing" 2>/dev/null || return 0
-    touch "$lock_file" 2>/dev/null || true
+    : >"$lock_file"
+    chmod 0600 "$lock_file"
 
-    local raw req_id action port ttl
-    raw=$(cat "$processing")
-    rm -f -- "$processing"
-    req_id=$(printf '%s' "$raw" | sed -n 's/.*"requestId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-    action=$(printf '%s' "$raw" | sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-    port=$(printf '%s' "$raw" | sed -n 's/.*"httpsPort"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1)
-    ttl=$(printf '%s' "$raw" | sed -n 's/.*"ttlMinutes"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1)
-    [[ -n $port ]] || port=8444
-    [[ -n $ttl ]] || ttl=120
+    local req_id="" action="" port="" ttl="" extend_min="" parsed_fields=""
+    if ! parsed_fields=$(printf '%s' "$raw" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+def s(k):
+    v = data.get(k, "")
+    return str(v).replace("\n", "").replace("\r", "") if isinstance(v, (str, int, float)) else ""
+def n(k, default):
+    v = data.get(k, default)
+    return str(v) if isinstance(v, int) and not isinstance(v, bool) else str(default)
+print(s("requestId"))
+print(s("action"))
+print(n("httpsPort", 8444))
+print(n("ttlMinutes", 120))
+print(n("extendMinutes", 120))
+'); then
+        rm -f -- "$lock_file"
+        write_bridge_status "" "poll-bridge" "FAILED" "Rejected malformed JSON sandbox request."
+        return 0
+    fi
+    {
+        IFS= read -r req_id
+        IFS= read -r action
+        IFS= read -r port
+        IFS= read -r ttl
+        IFS= read -r extend_min
+    } <<<"$parsed_fields"
+    [[ $port =~ ^[0-9]+$ ]] || port=8444
+    [[ $ttl =~ ^[0-9]+$ ]] || ttl=120
+    [[ $extend_min =~ ^[0-9]+$ ]] || extend_min=120
+
+    # Strict isolation: requests from inside the sandbox volume may ONLY extend or refresh status.
+    if [[ $req_source == "sandbox" && $action != "extend" && $action != "refresh-status" ]]; then
+        rm -f -- "$lock_file"
+        write_bridge_status "$req_id" "$action" "FAILED" "Action '${action}' is not permitted from inside the Training Sandbox."
+        return 0
+    fi
 
     write_bridge_status "$req_id" "$action" "RUNNING" "Executing sandbox '${action}'..."
     case "$action" in
@@ -601,6 +943,21 @@ poll_bridge() {
             else
                 rm -f -- "$lock_file"
                 write_bridge_status "$req_id" "start" "FAILED" "Sandbox start failed; check host RAM or run sudo bash oscar.sh sandbox start."
+            fi
+            ;;
+        extend)
+            if do_extend --minutes "$extend_min" >/dev/null 2>&1; then
+                local new_exp_iso new_rem_min new_exp_ep now_ep
+                new_exp_iso=$(env_value EXPIRES_AT '' "$runtime_dir/sandbox.meta")
+                new_exp_ep=$(sandbox_expiry_epoch || echo 0)
+                now_ep=$(sandbox_now_epoch)
+                new_rem_min=$(( (new_exp_ep - now_ep + 59) / 60 ))
+                ((new_rem_min < 1)) && new_rem_min=1
+                rm -f -- "$lock_file"
+                write_bridge_status "$req_id" "extend" "COMPLETED" "Extended Training Sandbox session (+${extend_min} min; ${new_rem_min} min remaining, expires ${new_exp_iso:-auto}, max 8h cap)."
+            else
+                rm -f -- "$lock_file"
+                write_bridge_status "$req_id" "extend" "FAILED" "Could not extend Training Sandbox; ensure the sandbox is running."
             fi
             ;;
         reset)
@@ -628,6 +985,7 @@ usage() {
     cat <<'EOF'
 Usage:
   sudo bash oscar.sh sandbox start [--port 8444] [--ttl-minutes 120] [--track operator|supervisor|administrator] [--admin-password PASS]
+  sudo bash oscar.sh sandbox extend [--minutes 120]
   sudo bash oscar.sh sandbox stop
   sudo bash oscar.sh sandbox reset [--port 8444] [--ttl-minutes 120] [--track operator|supervisor|administrator]
   sudo bash oscar.sh sandbox status [--json]
@@ -642,6 +1000,10 @@ case "$subcmd" in
     start)
         require_root
         do_start "$@"
+        ;;
+    extend)
+        require_root
+        do_extend "$@"
         ;;
     stop)
         require_root

@@ -1737,20 +1737,21 @@ public static class OscarLongPathTestHelper {
         Remove-DirectoryTreeLongPathSafe $junctionParent 'reparse guard fixture'
     }
 
-    # Verify Autoinstall USB Creator PBKDF2 web admin password hashing & user-data rendering under PS 5.1
+    # Verify Autoinstall USB Creator PBKDF2-SHA256 (310,000 iters) web admin password hashing & user-data rendering under PS 5.1
     $pbkdf2TestPw = 'TurnkeyPortal!2026#Admin'
     $pbkdf2Out = (& (Join-Path $PSHOME 'powershell.exe') -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
         -File $autoinstallUsbScript -TestOscarPbkdf2Only $pbkdf2TestPw | Select-Object -First 1).Trim()
-    Assert-True ($pbkdf2Out.StartsWith('# PBKDF2_PREENCODED:PBKDF2WithHmacSHA1:16:')) "Unexpected PBKDF2 output: $pbkdf2Out"
+    Assert-True ($pbkdf2Out.StartsWith('# PBKDF2_PREENCODED:PBKDF2WithHmacSHA256:310000:')) "Unexpected PBKDF2 output: $pbkdf2Out"
     Assert-True (-not $pbkdf2Out.Contains($pbkdf2TestPw)) 'Plaintext OSCAR web admin password leaked into PBKDF2 output.'
     $pbkdf2Parts = $pbkdf2Out -split ':'
     Assert-True ($pbkdf2Parts.Count -eq 5) "Expected 5 colon-separated PBKDF2 segments, got $($pbkdf2Parts.Count)."
     $saltBytes = [Convert]::FromBase64String($pbkdf2Parts[3])
     $dkBytes = [Convert]::FromBase64String($pbkdf2Parts[4])
-    $verifyKdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes([byte[]]([Text.Encoding]::UTF8.GetBytes($pbkdf2TestPw)), $saltBytes, 65536)
-    $expectedDk = [Convert]::ToBase64String($verifyKdf.GetBytes(16))
+    Assert-True ($saltBytes.Length -eq 16 -and $dkBytes.Length -eq 32) "Expected 16-byte salt and 32-byte PBKDF2-SHA256 derived key."
+    $verifyKdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes([byte[]]([Text.Encoding]::UTF8.GetBytes($pbkdf2TestPw)), $saltBytes, 310000, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    $expectedDk = [Convert]::ToBase64String($verifyKdf.GetBytes(32))
     $verifyKdf.Dispose()
-    Assert-True ($pbkdf2Parts[4] -ceq $expectedDk) 'PowerShell 5.1 PBKDF2 derived key did not match expected RFC2898 SHA1 key.'
+    Assert-True ($pbkdf2Parts[4] -ceq $expectedDk) 'PowerShell 5.1 PBKDF2-SHA256 derived key did not match expected RFC2898 SHA256 key.'
 
     # Verify Training Sandbox TTL auto-shutdown hardening in oscar-sandbox.ps1
     $sandboxSource = [IO.File]::ReadAllText($sandboxScript)
@@ -1906,6 +1907,36 @@ public static class OscarLongPathTestHelper {
         foreach ($supported in @('4.0.0', '4.1.0', '5.0.0')) {
             $script:MockSourceVersion = $supported
             Assert-UpgradeSourceVersionSupported
+        }
+    }
+
+    # Verify oscar-update.ps1 SemVer & 4.0+ floor guards under strict-mode Windows PowerShell 5.1
+    # (guards against cross-function $Matches scoping failures under Set-StrictMode).
+    & {
+        $env:OSCAR_UPDATE_TEST_MODE = '1'
+        try {
+            . $updateScript -Action help
+            foreach ($valid40 in @('4.0.0', '4.0.0-dev.1', '4.1.2-rc.1', '5.0.0')) {
+                Assert-SemVerFormat $valid40
+                Assert-SemVer40 $valid40
+            }
+            foreach ($pre40 in @('3.12.2', '3.9.2', '0.9.0')) {
+                Assert-SemVerFormat $pre40
+                $rejected = $false
+                try { Assert-SemVer40 $pre40 } catch { $rejected = $_.Exception.Message.Contains('requires OSCAR 4.0.0 or newer') }
+                Assert-True $rejected "oscar-update.ps1 Assert-SemVer40 did not reject pre-4.0 version '$pre40'."
+            }
+            foreach ($invalidVer in @('', '4.0', 'v4.0.0', 'latest')) {
+                $rejected = $false
+                try { Assert-SemVer40 $invalidVer } catch { $rejected = $_.Exception.Message.Contains('Invalid release version format') }
+                Assert-True $rejected "oscar-update.ps1 Assert-SemVer40 did not reject invalid version '$invalidVer'."
+            }
+            Assert-True (Test-SemVerGreater -A '4.0.0' -B '4.0.0-dev.1') 'Test-SemVerGreater must treat GA 4.0.0 as newer than 4.0.0-dev.1.'
+            Assert-True (-not (Test-SemVerGreater -A '4.0.0-dev.1' -B '4.0.0')) 'Test-SemVerGreater must not treat 4.0.0-dev.1 as newer than GA 4.0.0.'
+            Assert-True ((Assert-ChannelArg 'stable') -ceq 'stable') 'Assert-ChannelArg failed for stable.'
+            Assert-True ((Assert-ChannelArg 'dev') -ceq 'dev') 'Assert-ChannelArg failed for dev.'
+        } finally {
+            Remove-Item Env:OSCAR_UPDATE_TEST_MODE -ErrorAction SilentlyContinue
         }
     }
 

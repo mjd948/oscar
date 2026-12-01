@@ -109,6 +109,121 @@ function Save-UsbConfig([string]$TargetPath, [string]$Mode, [int]$IntervalMinute
     [System.IO.File]::WriteAllText($ConfigPath, $json, $Utf8NoBom)
 }
 
+function Protect-OscarSecretPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [ValidateSet('None', 'RX', 'F')][string]$DockerUsersAccess = 'None'
+    )
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $isDir = Test-Path -LiteralPath $Path -PathType Container
+    $inherit = if ($isDir) { '(OI)(CI)' } else { '' }
+    $grants = @(
+        $Path,
+        '/inheritance:r',
+        '/grant:r',
+        "*S-1-5-18:${inherit}F",
+        "*S-1-5-32-544:${inherit}F"
+    )
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $grants += "*${curSid}:${inherit}F"
+        }
+    } catch {}
+    if ($DockerUsersAccess -ne 'None') {
+        $prevNet = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            & net.exe localgroup docker-users *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $grants += "docker-users:${inherit}${DockerUsersAccess}"
+            }
+        } catch {} finally { $ErrorActionPreference = $prevNet }
+    }
+    $grants += '/Q'
+    $prevAcl = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        & icacls.exe @grants *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls.exe failed protecting $Path (exit $LASTEXITCODE)."
+        }
+    } finally { $ErrorActionPreference = $prevAcl }
+}
+
+function Get-KeyExportMarkerPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:OSCAR_USB_KEY_EXPORT_MARKER)) {
+        return $env:OSCAR_USB_KEY_EXPORT_MARKER
+    }
+    return (Join-Path $env:ProgramData 'OSCAR\usb-key-export.allow')
+}
+
+function Test-BridgeKeyExportAuthorized {
+    $envOpt = $env:OSCAR_ALLOW_BRIDGE_KEY_EXPORT
+    if ([string]::IsNullOrWhiteSpace($envOpt)) {
+        $envOpt = Get-EnvFileValue (Join-Path $ScriptRoot '.env') 'OSCAR_ALLOW_BRIDGE_KEY_EXPORT' 'false'
+    }
+    switch ($envOpt.Trim().ToLowerInvariant()) {
+        '1' { return $true }
+        'true' { return $true }
+        'yes' { return $true }
+    }
+    $marker = Get-KeyExportMarkerPath
+    if (-not (Test-Path -LiteralPath $marker)) { return $false }
+    try {
+        $item = Get-Item -LiteralPath $marker -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            return $false
+        }
+        $rawExp = ([IO.File]::ReadAllText($marker)).Trim()
+        if ($rawExp -notmatch '^\d+$') {
+            Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        $epochOrigin = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+        $nowEpoch = [int64][Math]::Floor(([DateTime]::UtcNow - $epochOrigin).TotalSeconds)
+        if ($nowEpoch -le [int64]$rawExp) {
+            return $true
+        }
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-AuthorizeKeyExport([string[]]$Tokens) {
+    Assert-Administrator
+    $ttlSec = 300
+    $revoke = $false
+    $i = 0
+    while ($i -lt $Tokens.Count) {
+        switch -Regex ($Tokens[$i]) {
+            '^(-TtlSeconds|--ttl-seconds)$' { $ttlSec = [int]$Tokens[$i + 1]; $i += 2; continue }
+            '^(-Revoke|--revoke)$'          { $revoke = $true; $i += 1; continue }
+            default { Fail "Unknown authorize-key-export option: $($Tokens[$i])" }
+        }
+    }
+    $marker = Get-KeyExportMarkerPath
+    if ($revoke) {
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        Write-Host 'Revoked temporary host bridge backup-key export authorization.' -ForegroundColor Yellow
+        return
+    }
+    if ($ttlSec -lt 30 -or $ttlSec -gt 900) {
+        Fail '-TtlSeconds must be between 30 and 900.'
+    }
+    $markerDir = Split-Path -Parent $marker
+    if (-not (Test-Path -LiteralPath $markerDir)) {
+        New-Item -ItemType Directory -Path $markerDir -Force | Out-Null
+    }
+    $epochOrigin = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    $expEpoch = [int64][Math]::Floor(([DateTime]::UtcNow - $epochOrigin).TotalSeconds) + $ttlSec
+    [IO.File]::WriteAllText($marker, "$expEpoch`n", $Utf8NoBom)
+    Protect-OscarSecretPath -Path $marker -DockerUsersAccess 'None'
+    Write-Host "Authorized host bridge backup-key export for $ttlSec seconds (until epoch $expEpoch)." -ForegroundColor Green
+}
+
 function Ensure-BackupKey([string]$CustomPath = '') {
     $keyPath = if (-not [string]::IsNullOrWhiteSpace($CustomPath)) {
         $CustomPath
@@ -120,12 +235,14 @@ function Ensure-BackupKey([string]$CustomPath = '') {
         if (-not (Test-Path -LiteralPath $secDir)) {
             New-Item -ItemType Directory -Path $secDir -Force | Out-Null
         }
+        Protect-OscarSecretPath -Path $secDir -DockerUsersAccess 'RX'
         $bytes = New-Object byte[] 48
         $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
         $rng.GetBytes($bytes)
         $rng.Dispose()
         $secret = [Convert]::ToBase64String($bytes) + "`n"
         [System.IO.File]::WriteAllText($keyPath, $secret, $Utf8NoBom)
+        Protect-OscarSecretPath -Path $keyPath -DockerUsersAccess 'None'
         Write-Host "Generated new AES-256/HMAC backup key at $keyPath" -ForegroundColor Yellow
         Write-Host "IMPORTANT: Copy $keyPath to secure off-host escrow (never store it solely on the USB backup drive)." -ForegroundColor Yellow
     }
@@ -639,9 +756,11 @@ function Invoke-Sync([string[]]$Tokens) {
                 Copy-Item -LiteralPath $prevLiveGzHost -Destination (Join-Path $winStageIn 'prev-live-immutable-paths.txt.gz') -Force
                 [System.IO.File]::WriteAllText((Join-Path $winStageIn 'inc-since-epoch.txt'), "$sinceEpochSec`n", $Utf8NoBom)
             }
+            Protect-OscarSecretPath -Path $winStageIn -DockerUsersAccess 'None'
             Copy-Item -LiteralPath $keyPath -Destination (Join-Path $winStageIn 'backup-key.txt') -Force
             $depStageDir = Join-Path $winStageIn 'deployment'
             New-Item -ItemType Directory -Path (Join-Path $depStageDir 'secrets'), (Join-Path $depStageDir 'tls') -Force | Out-Null
+            Protect-OscarSecretPath -Path $depStageDir -DockerUsersAccess 'None'
             Copy-Item -LiteralPath (Join-Path $ScriptRoot '.env') -Destination (Join-Path $depStageDir '.env') -Force
             foreach ($s in @('oscar-admin-password.txt', 'oscar-db-password.txt', 'postgres-bootstrap-password.txt')) {
                 Copy-Item -LiteralPath (Join-Path $ScriptRoot "secrets\$s") -Destination (Join-Path $depStageDir "secrets\$s") -Force
@@ -649,7 +768,7 @@ function Invoke-Sync([string[]]$Tokens) {
             foreach ($t in @('server.crt', 'server.key')) {
                 Copy-Item -LiteralPath (Join-Path $ScriptRoot "tls\$t") -Destination (Join-Path $depStageDir "tls\$t") -Force
             }
-            foreach ($relC in @('.dockerignore', '.env.example', 'DEPLOYMENT.md', 'QUICKSTART.md', 'compose.yaml', 'compose.octelium.yaml',
+            foreach ($relC in @('.dockerignore', '.env.example', 'DEPLOYMENT.md', 'QUICKSTART.md', 'compose.yaml', 'compose.tunnel.yaml',
                 'oscar.sh', 'oscar.bat', 'oscar-setup.sh', 'oscar-setup.ps1', 'oscar-storage.sh', 'oscar-storage.ps1',
                 'oscar-usb-backup.sh', 'oscar-usb-backup.ps1', 'oscar-usb-backup-engine.sh',
                 'configure-ubuntu-host.sh', 'configure-windows-host.ps1', 'validate-storage-archive.sh')) {
@@ -659,12 +778,19 @@ function Invoke-Sync([string[]]$Tokens) {
                 }
             }
             $raDir = Join-Path (Split-Path -Parent $archiveReal) 'remote-access'
-            if (Test-Path -LiteralPath (Join-Path $raDir 'octelium.env')) {
+            if (Test-Path -LiteralPath (Join-Path $raDir 'tunnel.env')) {
                 $raStage = Join-Path $winStageIn 'remote-access-src'
                 New-Item -ItemType Directory -Path $raStage -Force | Out-Null
-                Copy-Item -LiteralPath (Join-Path $raDir 'octelium.env') -Destination (Join-Path $raStage 'octelium.env') -Force
-                if (Test-Path -LiteralPath (Join-Path $raDir 'octelium-token.txt')) {
-                    Copy-Item -LiteralPath (Join-Path $raDir 'octelium-token.txt') -Destination (Join-Path $raStage 'octelium-token.txt') -Force
+                Copy-Item -LiteralPath (Join-Path $raDir 'tunnel.env') -Destination (Join-Path $raStage 'tunnel.env') -Force
+                if (Test-Path -LiteralPath (Join-Path $raDir 'tunnel-auth-key.txt')) {
+                    Copy-Item -LiteralPath (Join-Path $raDir 'tunnel-auth-key.txt') -Destination (Join-Path $raStage 'tunnel-auth-key.txt') -Force
+                }
+                $tsStateNode = Join-Path (Join-Path (Join-Path $raDir 'state') 'node') 'tailscaled.state'
+                $tsStateFlat = Join-Path (Join-Path $raDir 'state') 'tailscaled.state'
+                if (Test-Path -LiteralPath $tsStateNode -PathType Leaf) {
+                    Copy-Item -LiteralPath $tsStateNode -Destination (Join-Path $raStage 'tailscaled.state') -Force
+                } elseif (Test-Path -LiteralPath $tsStateFlat -PathType Leaf) {
+                    Copy-Item -LiteralPath $tsStateFlat -Destination (Join-Path $raStage 'tailscaled.state') -Force
                 }
             }
 
@@ -782,16 +908,17 @@ for s in oscar-admin-password.txt oscar-db-password.txt postgres-bootstrap-passw
     cp -f "/stage/deployment/secrets/$s" "/tmp/work/sec/secrets/$s"
 done
 cp -f /stage/deployment/tls/server.crt /stage/deployment/tls/server.key /tmp/work/sec/tls/
-if [[ -d /stage/remote-access-src && -f /stage/remote-access-src/octelium.env && ! -L /stage/remote-access-src/octelium.env ]]; then
+if [[ -d /stage/remote-access-src && -f /stage/remote-access-src/tunnel.env && ! -L /stage/remote-access-src/tunnel.env ]]; then
     mkdir -p /tmp/work/sec/remote-access
-    cp -f /stage/remote-access-src/octelium.env /tmp/work/sec/remote-access/octelium.env
-    [[ -f /stage/remote-access-src/octelium-token.txt && ! -L /stage/remote-access-src/octelium-token.txt ]] && cp -f /stage/remote-access-src/octelium-token.txt /tmp/work/sec/remote-access/octelium-token.txt || true
+    cp -f /stage/remote-access-src/tunnel.env /tmp/work/sec/remote-access/tunnel.env
+    [[ -f /stage/remote-access-src/tunnel-auth-key.txt && ! -L /stage/remote-access-src/tunnel-auth-key.txt ]] && cp -f /stage/remote-access-src/tunnel-auth-key.txt /tmp/work/sec/remote-access/tunnel-auth-key.txt || true
+    [[ -f /stage/remote-access-src/tailscaled.state && ! -L /stage/remote-access-src/tailscaled.state ]] && cp -f /stage/remote-access-src/tailscaled.state /tmp/work/sec/remote-access/tailscaled.state || true
 fi
 tar -C /tmp/work/sec -czf /tmp/work/sec.tar.gz .
 openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:/stage/backup-key.txt -in /tmp/work/sec.tar.gz -out /stage/out/deployment-secrets.tar.gz.enc
 
 rel_files=()
-for c in .dockerignore .env.example DEPLOYMENT.md QUICKSTART.md compose.yaml compose.octelium.yaml \
+for c in .dockerignore .env.example DEPLOYMENT.md QUICKSTART.md compose.yaml compose.tunnel.yaml \
     oscar.sh oscar.bat oscar-setup.sh oscar-setup.ps1 oscar-storage.sh oscar-storage.ps1 \
     oscar-usb-backup.sh oscar-usb-backup.ps1 oscar-usb-backup-engine.sh \
     configure-ubuntu-host.sh configure-windows-host.ps1 validate-storage-archive.sh; do
@@ -1214,6 +1341,8 @@ function Invoke-Restore([string[]]$Tokens) {
     $credsStage = Join-Path $env:TEMP "oscar-usb-creds-$([Guid]::NewGuid().ToString('N'))"
     $credsIn = Join-Path $env:TEMP "oscar-usb-credin-$([Guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path $credsStage, $credsIn -Force | Out-Null
+    Protect-OscarSecretPath -Path $credsStage -DockerUsersAccess 'None'
+    Protect-OscarSecretPath -Path $credsIn -DockerUsersAccess 'None'
     try {
         $encFile = Join-Path $snapDir 'deployment-secrets.tar.gz.enc'
         Copy-Item -LiteralPath $keyFull -Destination (Join-Path $credsIn 'backup-key.txt') -Force
@@ -1239,10 +1368,16 @@ function Invoke-Restore([string[]]$Tokens) {
             else { $_ }
         }
         [System.IO.File]::WriteAllText((Join-Path $ScriptRoot '.env'), (($envLines -join "`n") + "`n"), $Utf8NoBom)
+        Protect-OscarSecretPath -Path (Join-Path $ScriptRoot '.env') -DockerUsersAccess 'None'
         foreach ($sub in @('secrets', 'tls')) {
             $dst = Join-Path $ScriptRoot $sub
             if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
             Copy-Item -LiteralPath (Join-Path $credsStage $sub) -Destination $dst -Recurse -Force
+            Protect-OscarSecretPath -Path $dst -DockerUsersAccess 'RX'
+        }
+        $restoredBackupKey = Join-Path $ScriptRoot 'secrets\backup-key.txt'
+        if (Test-Path -LiteralPath $restoredBackupKey) {
+            Protect-OscarSecretPath -Path $restoredBackupKey -DockerUsersAccess 'None'
         }
 
         foreach ($vol in @('oscar_oscar_state', 'oscar_postgres_data')) {
@@ -1479,9 +1614,14 @@ function Write-AgentStatusJson($OverrideJob) {
                 $latestFile = Join-Path $mountPath 'OSCAR-Backup\LATEST'
                 if (Test-Path -LiteralPath $latestFile) {
                     $snapId = Get-EnvFileValue $latestFile 'snapshot_id' ''
-                    $epFile = Join-Path $mountPath "OSCAR-Backup\snapshots\$snapId\epoch.json"
-                    if (Test-Path -LiteralPath $epFile) {
-                        $latestSnap = Get-Content -LiteralPath $epFile -Raw | ConvertFrom-Json
+                    if ($snapId -cmatch '^[A-Za-z0-9._-]{1,128}$' -and (-not $snapId.StartsWith('.')) -and (-not $snapId.Contains('..'))) {
+                        $epFile = Join-Path $mountPath "OSCAR-Backup\snapshots\$snapId\epoch.json"
+                        if (Test-Path -LiteralPath $epFile) {
+                            $epItem = Get-Item -LiteralPath $epFile -Force -ErrorAction SilentlyContinue
+                            if ($epItem -and (-not $epItem.PSIsContainer) -and (($epItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                                $latestSnap = Get-Content -LiteralPath $epFile -Raw | ConvertFrom-Json
+                            }
+                        }
                     }
                 }
             } else {
@@ -1509,9 +1649,10 @@ function Write-AgentStatusJson($OverrideJob) {
             filesystem       = 'ntfs'
             fsUuid           = ''
             timerActive      = $timerActive
-            driveState       = $driveState
-            backupKeyPresent = $keyPresent
-            driveTotalBytes  = $totalBytes
+            driveState                = $driveState
+            backupKeyPresent          = $keyPresent
+            bridgeKeyExportAuthorized = (Test-BridgeKeyExportAuthorized)
+            driveTotalBytes           = $totalBytes
             driveFreeBytes   = $freeBytes
             backupUsedBytes  = $usedBytes
             latestSnapshot   = $latestSnap
@@ -1541,6 +1682,19 @@ function Invoke-AgentTick([switch]$StatusOnly) {
 
     if ($act -ceq 'export-backup-key') {
         if ($reqId -match '^[A-Za-z0-9-]{8,64}$') {
+            if (-not (Test-BridgeKeyExportAuthorized)) {
+                $nowIso = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+                Write-AgentStatusJson ([ordered]@{
+                    requestId   = $reqId
+                    action      = 'export-backup-key'
+                    state       = 'FAILED'
+                    startedAt   = $startedAt
+                    finishedAt  = $nowIso
+                    requestedBy = $reqBy
+                    message     = 'Bridge backup-key export is disabled by default for host secret isolation. Authorize a temporary 5-minute window on the host with .\oscar.bat usb-backup authorize-key-export (or set OSCAR_ALLOW_BRIDGE_KEY_EXPORT=true), or copy secrets\backup-key.txt directly on the host.'
+                })
+                return
+            }
             $keyPath = Ensure-BackupKey
             $keyText = [System.IO.File]::ReadAllText($keyPath)
             Invoke-ControlDirSh "cat >/var/lib/oscar/.moduledata/usb-backup-control/.escrow.tmp && mv -f /var/lib/oscar/.moduledata/usb-backup-control/.escrow.tmp /var/lib/oscar/.moduledata/usb-backup-control/escrow-$reqId.key" $keyText | Out-Null
@@ -1671,21 +1825,23 @@ Usage:
   .\oscar.bat usb-backup status
   .\oscar.bat usb-backup verify [-From PATH] [-BackupKey FILE] [-Deep]
   .\oscar.bat usb-backup restore [-From PATH] [-BackupKey FILE] [-ArchiveDir PATH] -Confirm RESTORE
+  .\oscar.bat usb-backup authorize-key-export [-TtlSeconds 300 | -Revoke]
   .\oscar.bat usb-backup install-agent
 "@
 }
 
 switch ($Subcommand.ToLowerInvariant()) {
-    'list-drives'   { Invoke-ListDrives }
-    'prepare-drive' { Invoke-PrepareDrive $RemainingArgs }
-    'mode'          { Invoke-Mode $RemainingArgs }
-    'sync'          { Invoke-Sync $RemainingArgs }
-    'eject'         { Invoke-Eject $RemainingArgs }
-    'attach'        { Invoke-Attach }
-    'status'        { Invoke-Status }
-    'verify'        { Invoke-Verify $RemainingArgs }
-    'restore'       { Invoke-Restore $RemainingArgs }
-    'install-agent' { Invoke-InstallAgent }
+    'list-drives'          { Invoke-ListDrives }
+    'prepare-drive'        { Invoke-PrepareDrive $RemainingArgs }
+    'mode'                 { Invoke-Mode $RemainingArgs }
+    'sync'                 { Invoke-Sync $RemainingArgs }
+    'eject'                { Invoke-Eject $RemainingArgs }
+    'attach'               { Invoke-Attach }
+    'status'               { Invoke-Status }
+    'verify'               { Invoke-Verify $RemainingArgs }
+    'restore'              { Invoke-Restore $RemainingArgs }
+    'authorize-key-export' { Invoke-AuthorizeKeyExport $RemainingArgs }
+    'install-agent'        { Invoke-InstallAgent }
     'agent-tick'    { Invoke-AgentTick -StatusOnly:($RemainingArgs -contains '-StatusOnly' -or $RemainingArgs -contains '--status-only') }
     'agent-watch'   { Invoke-AgentWatch }
     'help'          { Show-Usage }

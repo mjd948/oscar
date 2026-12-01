@@ -1,6 +1,6 @@
-# OSCAR 4.0.0 backup, restore, and recovery
+# OSCAR 4.0.2 backup, restore, and recovery
 
-OSCAR 4.0.0 can create one coordinated recovery snapshot of the PostgreSQL cluster, application
+OSCAR 4.0.2 can create one coordinated recovery snapshot of the PostgreSQL cluster, application
 state, primary Parquet cold tier, release configuration, and encrypted deployment credentials.
 Fresh installations default to `OSCAR_BACKUP_MODE=disabled`; backup creation, verification, restore,
 and the retired prune command remain unavailable until an administrator explicitly changes the
@@ -27,7 +27,7 @@ The current snapshot is stored under `${OSCAR_BACKUP_DIR}/<backup-id>`, where th
 | `postgres/` | Plain-format `pg_basebackup` of the complete PostgreSQL cluster, with required WAL streamed into the backup |
 | `oscar-state.tar.gz` | Mutable `/var/lib/oscar` application state, including saved SensorHub configuration (`config.json` PBKDF2 user/role records), `.moduledata/oscar-identity.json` (WebAuthn Passkey public keys, user Operational View scopes, Federation Service Tokens, OIDC/tunnel policy, and SHA-256 persistent session digests), journal, daily files, videos/JPEGs, reports, and adjudication artifacts; excludes the separately captured archive path, reproducible transient DuckDB scratch at `/var/lib/oscar/duckdb-tmp`, any legacy embedded backup mountpoint, and the verified image-owned links (`lib`, `web`, `rules`, `documentation`, `trusted_certificates`, `config`, and `logback.xml`) that the restored image recreates |
 | `archive.tar.gz` | Complete configured `/var/lib/oscar/archive` data tree, excluding the host-local `.oscar-storage-root` identity |
-| `deployment-secrets.tar.gz.enc` | `.env`, `secrets/`, `tls/`, and (when configured under the deployment storage root) `remote-access/` (`octelium.env` and `octelium-token.txt`), encrypted with AES-256-CBC and PBKDF2 using the external backup key |
+| `deployment-secrets.tar.gz.enc` | `.env`, `secrets/`, `tls/`, and (when configured under the deployment storage root) `remote-access/` (`tunnel.env`, optional `tunnel-auth-key.txt`, and persistent WireGuard `tailscaled.state`), encrypted with AES-256-CBC and PBKDF2 using the external backup key |
 | `release-config.tar.gz` | Non-secret Compose, image-build, sample environment, and release documentation files |
 | `epoch.json` | Backup UUID, backup ID, UTC creation time, OSCAR version, PostgreSQL LSN, archive root, and creation state |
 | `archive-generation-ids.txt` | Canonically sorted, duplicate-free UUIDs for the exact active/sealed archive generations captured by this backup; validation is streaming and bounded at 1,000,000 entries/37,000,000 bytes |
@@ -134,7 +134,7 @@ scale. The automated restore returns PostgreSQL to the consistent endpoint inclu
 
 Compose enables PostgreSQL data checksums for **new** clusters and WAL compression, but explicitly
 runs PostgreSQL with `archive_mode=off`. It sets no external archive command or timeout and mounts no
-host WAL directory. OSCAR 4.0.0 supports restore only to the consistency endpoint carried by the
+host WAL directory. OSCAR 4.0.2 supports restore only to the consistency endpoint carried by the
 selected base backup; it does not provide point-in-time recovery to an arbitrary timestamp or LSN.
 The restore promotes the recovered cluster onto a fresh timeline without consulting an external WAL
 archive.
@@ -416,7 +416,7 @@ that payload because streamed `postgres/pg_wal` is sufficient. Before
 stopping or replacing anything,
 the command requires the same valid backup ID twice, authenticates/verifies the backup, validates the
 release-configuration archive, and proves that the current `.env`, backup epoch, and backed-up
-`.env.example` all identify exactly OSCAR 4.0.0. It also requires every exact image resolved by the
+`.env.example` all identify exactly OSCAR 4.0.2. It also requires every exact image resolved by the
 current Compose configuration to exist locally; restore never substitutes or pulls a different tag.
 
 A restore attempt does not change the recovery point's lifecycle state. An accepted recovery point
@@ -472,9 +472,9 @@ The restore workflow:
     post-promotion write across checkpoint and clean restart while `archive_mode` remains off;
 12. removes the persisted one-time recovery settings, restarts PostgreSQL while OSCAR remains
     stopped, and requires the recovery GUCs to return to defaults with no pending restart; and
-13. starts OSCAR/gateway (and, whenever the snapshot contains `remote-access/octelium.env` +
-    `octelium-token.txt`, restores `${OSCAR_STORAGE_ROOT}/remote-access/` with owner-only `0700`/`0600`
-    permissions and invokes `oscar-remote-access sync` so the Octelium Zero Trust tunnel reconnects
+13. starts OSCAR/gateway (and, whenever the snapshot contains `remote-access/tunnel.env`,
+    restores `${OSCAR_STORAGE_ROOT}/remote-access/` including `tailscaled.state` with owner-only `0700`/`0600`
+    permissions and invokes `oscar-remote-access sync` so the Headscale/WireGuard Zero-Trust tunnel reconnects
     automatically on replacement hardware) and waits for complete Compose health: top-level auto-start modules must be
     started and nested lane devices must have completed their startup attempts, rather than merely
     accepting HTTP availability. A device may settle offline without hiding its status UI.
@@ -610,7 +610,7 @@ and approver.
 
 ## Recovery boundary: no PITR
 
-OSCAR 4.0.0 does not continuously archive PostgreSQL WAL and does not support point-in-time recovery.
+OSCAR 4.0.2 does not continuously archive PostgreSQL WAL and does not support point-in-time recovery.
 The supported target is the consistency endpoint inside one verified coordinated snapshot. Physical
 PostgreSQL base backups (`pg_basebackup`) are bound to their PostgreSQL major version (`PG_VERSION`)
 and restore directly into native `/var/lib/postgresql/<major>/docker` inside `oscar_postgres_data`;
@@ -626,7 +626,7 @@ replacement commits it. Cleanup may then remove the prior non-current fully acce
 snapshot. This order prevents a failed backup or crash from leaving zero authenticated recovery points.
 
 Manual snapshot pruning is unnecessary under this one-snapshot `CURRENT` model; retired retention
-settings (`OSCAR_BACKUP_RETENTION_COUNT`, `OSCAR_BACKUP_AUTO_PRUNE`) are not part of OSCAR 4.0.0.
+settings (`OSCAR_BACKUP_RETENTION_COUNT`, `OSCAR_BACKUP_AUTO_PRUNE`) are not part of OSCAR 4.0.2.
 Never hand-edit `CURRENT` or delete a pointed-to snapshot.
 
 Define a policy that retains enough **verified, off-host** snapshot copies to meet recovery
