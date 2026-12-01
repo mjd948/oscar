@@ -1,6 +1,6 @@
 # OSCAR Diagnostic Flight Recorder & Redacted Support Bundle Guide
 
-OSCAR 4.0.0 includes a built-in, zero-configuration **Diagnostic Flight Recorder** and **Redacted Support Bundle (`.zip`)** system spanning both the browser console (`SupportDiagnostics.ts`) and the OpenSensorHub/Docker backend (`SupportBundleHandler.java` + `oscar.sh` / `oscar.bat support-bundle`). Operators and site administrators can export a complete, secret-scrubbed troubleshooting archive in one click from the web UI—or from the host command line even when containers are stopped, degraded, or unable to boot.
+OSCAR 4.0.2 includes a built-in, zero-configuration **Diagnostic Flight Recorder** and **Redacted Support Bundle (`.zip`)** system spanning both the browser console (`SupportDiagnostics.ts`) and the OpenSensorHub/Docker backend (`SupportBundleHandler.java` + `oscar.sh` / `oscar.bat support-bundle`). Operators and site administrators can export a complete, secret-scrubbed troubleshooting archive in one click from the web UI—or from the host command line even when containers are stopped, degraded, or unable to boot.
 
 For a captioned 1080p walkthrough, watch [Module 18 (`18-operator-help-and-support-bundle.mp4`)](https://github.com/ORNL/oscar-video-guides/blob/main/videos/18-operator-help-and-support-bundle.mp4) in [VIDEO_GUIDES.md](VIDEO_GUIDES.md) or directly inside the OSCAR Viewer via **Help (`?`) -> Manual & Video Guides**.
 
@@ -115,5 +115,5 @@ Both client and server flight recorders sanitize strings **at capture time** (`r
   - JSON/YAML/env key-value pairs matching `password`, `passwd`, `pwd`, `secret`, `api_key`, `*token`, `private_key`, or `passphrase`
   - Email addresses (`a***@example.org`)
 - **Never read or packaged under any mode:**
-  - `secrets/*` and `/run/secrets/*` (database, bootstrap, admin, backup, and Octelium tunnel token files)
+  - `secrets/*` and `/run/secrets/*` (database, bootstrap, admin, backup, and remote-access WireGuard tunnel key/state files)
   - `tls/*.key`, PEM private keys, and `.keystore/*`

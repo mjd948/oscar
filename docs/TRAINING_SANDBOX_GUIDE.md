@@ -1,6 +1,6 @@
-# OSCAR 4.0.0 Guided Walkthrough Refresher (`:443`) & Ephemeral Hands-On Training Sandbox (`oscar-sandbox` `:8444`)
+# OSCAR 4.0.2 Guided Walkthrough Refresher (`:443`) & Ephemeral Hands-On Training Sandbox (`oscar-sandbox` `:8444`)
 
-OSCAR 4.0.0 provides two complementary, built-in training and refresher experiences for gatehouse operators, shift supervisors, and system administrators:
+OSCAR 4.0.2 provides two complementary, built-in training and refresher experiences for gatehouse operators, shift supervisors, and system administrators:
 
 1. **Anytime Live Console Guided Walkthrough (`:443` — Read-Only Refresher Mode):** Click **Guided Walkthrough** (*graduation-cap icon* in the top navigation bar, or inside **Help (`?`)** — *circled question-mark icon* — `-> Manual & Video Guides`) at any time during a live shift to open the side-by-side coach (`READ-ONLY REFRESHER` badge). Designed as a complete, self-contained primary learning path for operators, supervisors, and administrators, users can browse all **22 role-based labs** (100% localized across `en`, `es`, `fr`, `el` with per-lab **Plain-Language Key Terms** glossaries, **Watch Out / Common Pitfalls** callouts, role permission summaries, and track progress bars), watch offline `1080p` 4-language captioned videos, view annotated `1920×1080` reference screenshots, read inline visual symbol introductions for every navigation icon, navigate to pages, and click **Highlight [Page / Tool] Icon** with **zero** simulated alarm injections, **zero** `/stage-track` server mutations, and **zero** background polling when closed.
 2. **Isolated Ephemeral Hands-On Practice Sandbox (`oscar-sandbox` on `:8444`):** Launch a completely isolated disposable practice stack (`1-click` from inside **Guided Walkthrough** or **Help (`?`)** when `enable-ui-bridge` is active on Ubuntu, or via `oscar.sh` / `oscar.bat sandbox start`) to inject simulated radiation alarms and detector faults, upload practice `.n42` / `.uff` / `.csv` / `.pmtiles` files, and practice **Split-Pane SensorHub Admin** edits with 100% zero impact on live PostgreSQL, Parquet archives, `config.json`, or physical RPM relays.
@@ -16,8 +16,8 @@ A core requirement of radiation portal operations is that training data, practic
 - **Live Console (`:443`) vs. Practice Sandbox (`:8444`):**
   - Inside **Guided Walkthrough** on `:443` (`READ-ONLY REFRESHER`), reading steps, playing videos, and highlighting controls is 100% read-only; however, clicking actual operational controls on the underlying `:443` page acts on the live site.
   - Inside `:8444` (`TRAINING SANDBOX`), every lane (`DemoLane01` / `DemoLane02`), Rapiscan stream, camera feed, database table, and configuration file is disposable — you can freely inject alarms, test faults, and edit lanes without affecting the live portal.
-- **Automatic 2-Hour Shutdown & Complete Data Wipe (`120 min` Default TTL):**
-  - Once launched, `:8444` **automatically shuts down 120 minutes (2 hours) later** (configurable via `--ttl-minutes` / `-TtlMinutes` on CLI) so practice containers can never consume server memory overnight. Expiration is enforced by two independent layers: the primary OS timer (`oscar-sandbox-expiry.timer` on Ubuntu Server 24.04 / 26.04 LTS; `OSCAR-SandboxExpiry` Scheduled Task with battery and missed-run resilience on Windows 11) plus a deterministic TTL backstop check inside the host bridge poller (`oscar-sandbox-agent` every `30 s` on Ubuntu; `OSCAR-SandboxAgent` every `20 s` on Windows).
+- **Automatic 2-Hour Shutdown, 1-Click `+2h` Extension (8h Max) & Complete Data Wipe (`120 min` Default TTL):**
+  - Once launched, `:8444` **automatically shuts down 120 minutes (2 hours) later** (configurable via `--ttl-minutes` / `-TtlMinutes` on CLI) so practice containers can never consume server memory overnight. Any authenticated trainee (`Viewer`, `Operator`, or `Administrator`) can click **Extend +2h** directly inside the `:8444` Training Coach countdown banner (or from `:443` `Help (?)` / `Guided Walkthrough`, or via `sudo bash oscar.sh sandbox extend --minutes 120` / `.\oscar.bat sandbox extend -Minutes 120`) to add `+2` hours in place without restarting or losing practice progress, bounded to a hard **8-hour (`480 min`)** ceiling from the current time. Expiration is enforced by two independent layers: the primary OS timer (`oscar-sandbox-expiry.timer` on Ubuntu Server 24.04 / 26.04 LTS; `OSCAR-Sandbox-Expiry` Scheduled Task with battery and missed-run resilience on Windows 11) plus a deterministic TTL backstop check inside the host bridge poller (`oscar-sandbox-agent` every `30 s` on Ubuntu; `OSCAR-SandboxAgent` every `20 s` on Windows).
   - Both the `:443` launcher card and the `:8444` top bar / Coach banner display a **live countdown and local shutdown clock time** (for example, `Auto-shutdown in 1h 58m (at 10:59 PM)`).
   - When the timer reaches `0` (or an Administrator clicks **Stop & Flush** / **Reset**), `docker compose down -v --remove-orphans` **permanently erases all `:8444` practice alarms, uploads, users, and lane edits in `< 2 s`** (`"storageMode": "PARQUET_PRIMARY"` with `"enabled": false` — `0` `.parquet` files written, `0` `osg_*` staging partitions, and `0` legacy GIN indexes). **Download your 1-page PDF Training Completion Record before the timer expires** if you want a completion record.
 - **Sign-In Credentials, Remote Zero-Trust Subdomain (`<site>-sandbox.<hub>`) + Let's Encrypt & Shared Passkeys, and Export Watermarks:**
@@ -31,7 +31,7 @@ A core requirement of radiation portal operations is that training data, practic
 | Dimension | Operational OSCAR (`compose.yaml`, `:443`) | Ephemeral Training Sandbox (`compose.sandbox.yaml`, `:8444`) |
 | :--- | :--- | :--- |
 | **Docker Compose Project** | `oscar` | `oscar-sandbox` |
-| **Container Images** | `oscar:4.0.0`, `oscar-postgis:4.0.0`, `nginx-unprivileged:1.30.8-alpine` | Reuses the exact already-installed `4.0.0` images (`0 B` extra image download) |
+| **Container Images** | `oscar:4.0.2`, `oscar-postgis:4.0.2`, `nginx-unprivileged:1.30.8-alpine` | Reuses the exact already-installed `4.0.0` images (`0 B` extra image download) |
 | **PostgreSQL Volume** | `oscar_postgres_data:/var/lib/postgresql` (persistent PG 19.0 native versioned `PGDATA=/var/lib/postgresql/19/docker`, checksummed, `0` anonymous volumes) | `oscar_sandbox_pg:/var/lib/postgresql` (disposable PG 19.0 native versioned `PGDATA`, `0` anonymous volumes, wiped on `stop`/`reset`/TTL) |
 | **Application State Volume** | `oscar_oscar_state` (persistent `config.json`, Passkeys, journals) | `oscar_sandbox_state` (disposable, wiped on `stop`/`reset`/TTL) |
 | **Parquet Cold Archive** | Host bind-mount `OSCAR_ARCHIVE_DIR` (`"storageMode": "PARQUET_PRIMARY"`, `"enabled": true`) | **Zero host bind-mounts**; `tmpfs` `/var/lib/oscar/archive` + `"storageMode": "PARQUET_PRIMARY"` with `"enabled": false` (no `HOT_RETENTION` rewrite in `entrypoint.sh`, full ephemeral CRUD, `0` `.parquet` files, `0` `osg_*` stage partitions, `0` legacy GIN indexes) |
@@ -46,7 +46,7 @@ A core requirement of radiation portal operations is that training data, practic
 
 ### 2.1 Ubuntu Server 24.04 & 26.04 LTS CLI
 
-From the extracted OSCAR 4.0.0 release directory:
+From the extracted OSCAR 4.0.2 release directory:
 
 ```bash
 # Launch the isolated sandbox on HTTPS port 8444 (default 120-minute auto-expiry TTL)
@@ -58,6 +58,9 @@ sudo bash oscar.sh sandbox start --port 8444 --ttl-minutes 120 --track operator
 # Check sandbox container status and remaining TTL
 sudo bash oscar.sh sandbox status
 
+# Extend an active sandbox session by +120 minutes in place (capped at 8h from now)
+sudo bash oscar.sh sandbox extend --minutes 120
+
 # Reset all sandbox volumes back to a clean slate in seconds
 sudo bash oscar.sh sandbox reset --track administrator
 
@@ -67,7 +70,7 @@ sudo bash oscar.sh sandbox stop
 
 ### 2.2 Windows 11 + Docker Desktop (WSL 2) CLI
 
-From an Administrator PowerShell or Command Prompt in the OSCAR 4.0.0 release directory:
+From an Administrator PowerShell or Command Prompt in the OSCAR 4.0.2 release directory:
 
 ```powershell
 # Launch the isolated sandbox on HTTPS port 8444
