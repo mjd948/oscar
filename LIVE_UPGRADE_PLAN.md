@@ -767,3 +767,57 @@ test server, so the user chose a completely fresh start with no old data kept, r
   start (same id). This is cosmetic.
 - **Rollback:** none to 3.x data (wiped on purpose). If 4.0 had failed: remove the 4.0 volumes, then
   `oscar.sh init` in a fresh copy of the 3.12.2 release with the saved config.
+
+## Update to 4.0.2 (ORNL merge, nightly job): live deployment (2026-12-01)
+The live build before this was `/opt/oscar/oscar-4.0.0-mjd948.2` (the phone-detector build from
+`feat/phone-detector-4.0` 9f237f1, deployed 2026-11-29 20:44 UTC; no tag, recorded in memory only).
+Rollin already held it, and since the morning it also held the hand-resolved modules merge of ORNL 4.0.2
+(`BucketHandler`: our per-bucket permissions plus ORNL's admin-only create/delete) and the custom-role
+re-hash fix (`84749773`: 4.0.2's sign-in password re-hash no longer widens the phone's `mobile-ingest`
+role). The two earlier 4.0.2 nightly runs stopped on exactly those.
+
+- **Pins:** parent `nightly/v4.0.2` (merge of `v4.0.2`; only the submodule pointers conflicted), osh-core
+  `da4f1881e` (merge of ORNL `e982a452b`, no code of ours), modules `84749773` (unchanged), viewer
+  `ad73685` (merge of ORNL `8236849`, clean), osh-addons `11d63413`, video-guides `d1d4f2f`.
+- **Release:** `oscar-4.0.2-mjd948.1.zip`, SHA-256 `b59a049e2d1a716e…`.
+- **Checks before the build:** viewer tsc, 381/381 component tests, build; phone contract check OK;
+  release metadata + 2 node tests; gradle modules/osh-core 661 passed (incl. `CustomRoleRehashTest`,
+  `BucketPermissionScopeTest`, phone driver 18); PostGIS 164 with only the 7 root-only failures plus the
+  2 knock-ons that pass alone; PostGIS tiered 107/107.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.0.0-mjd948.2 (live's own zip) | acceptance passes (4 portal lanes with video, Patrol 1 moving); phone1 403 everywhere except `mobile/PHONE1` | |
+| stop, snapshot, `oscar.sh upgrade` | healthy on 4.0.2 | 6 s + 0 s (111 MB) + 62 s |
+| acceptance, `check-event-log-paging` | pass | |
+| phone mock (live readings + one alarm event as phone1) | 75/75 live, 1 event linked to an occupancy | |
+| phone1 permissions after its sign-in re-hash (SHA1 → SHA256) | unchanged: 403 on bucket list, reports, adjudication, CS API; 200 on `mobile/PHONE1` | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts | |
+| rollback: stop, restore, start 4.0.0 | healthy, new occupancies, phone1 still limited | 6 s + 0 s + 53 s |
+
+The only acceptance "failure" in the rehearsal is `POST /login/webauthn/options` → 400 because dind is
+reached by IP (passkey RP ID is the hostname); same on baseline and 4.0.2.
+
+**Live:** `/opt/oscar/oscar-4.0.2-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/
+`secrets/`/`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled,
+`OSCAR_GUI_UPDATE=disabled` kept). Images pre-built beside live (the first try failed on an Ubuntu
+mirror timeout; the retry built). `config.json` saved to `/opt/oscar/snapshots/config.json.pre-v4.0.2-mjd948.1`.
+Outage 13:13:02–13:15:53 UTC (171 s): `oscar.sh stop` 6 s, snapshot `/opt/oscar/snapshots/pre-v4.0.2-mjd948.1`
+2 s (270 MB), `oscar.sh upgrade` 164 s (Patrol 1's RS-350 is still off, which slows the start). The upgrade
+re-pointed the sandbox and usb-backup units itself.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before
+(4 portal lanes online with video; Patrol 1 offline before and after); `check-event-log-paging`,
+`check-gateway-routes` 29/29 and `archive verify` pass; 0 "mutable and immutable"; phone1 permissions
+identical to 4.0.0. The only ERROR lines are Patrol 1's RPM retrying its offline site simulator (plus its
+WebID subscription failing for the same reason). New occupancies arriving after the upgrade.
+
+**Rollback** (only together with the snapshot; anything recorded on 4.0.2 since 13:15 is lost):
+```bash
+cd /opt/oscar/oscar-4.0.2-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.0.2-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.0.0-mjd948.2 && bash oscar.sh start
+```
+Then point the usb-backup / sandbox agent units back at the 4.0.0-mjd948.2 dir and `systemctl daemon-reload`.
