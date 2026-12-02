@@ -821,3 +821,55 @@ bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar
 cd /opt/oscar/oscar-4.0.0-mjd948.2 && bash oscar.sh start
 ```
 Then point the usb-backup / sandbox agent units back at the 4.0.0-mjd948.2 dir and `systemctl daemon-reload`.
+
+## Update to 4.0.3 (ORNL merge, nightly job): live deployment (2026-12-02)
+The live build before this was `/opt/oscar/oscar-4.0.2-mjd948.1` (tag `v4.0.2-mjd948.1`); rollin already
+contained it in every repo. ORNL 4.0.3 (Beignet) upgrades 4.0.0–4.0.2 in place. Its main change is the
+sparse, deduplicated cold-archive catalog (`oscar_archive_stream_set`, `oscar_archive_stream_catalog`,
+osh-addons#32 / oscar#116), plus the `/sensorhub/admin` 256m upload limit, sandbox `:8444` TLS,
+community fixes #117–#120 and viewer `cross-spawn` 7.1.0.
+
+- **Pins:** parent `nightly/v4.0.3` (merge of `v4.0.3`; only the submodule pointers conflicted), osh-core
+  `da4f1881e` (unchanged: ORNL kept `e982a452b`), modules `b326479f` (merge of ORNL `7a5e3e81`, clean),
+  viewer `650cdc5` (merge of ORNL `d98ea89d`, clean), osh-addons `51501f8b`, video-guides `d1d4f2f`.
+  Our diff from ORNL is identical before and after the merge in all three merged repos (no silent loss).
+- **Release:** `oscar-4.0.3-mjd948.1.zip`, SHA-256 `551a825f1a81bade…`.
+- **Checks before the build:** viewer tsc, 381/381 component tests, build; phone contract check OK;
+  release metadata + 2 node tests; gradle modules/osh-core 661 passed; PostGIS 164 with the 7 root-only
+  failures plus the 2 knock-ons (`backgroundOperation…`, `readSessionPool…`), which pass alone and fail
+  identically on a clean ORNL v4.0.3 checkout; PostGIS tiered 107/107.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.0.2-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video, Patrol 1 moving) | |
+| stop, snapshot, `oscar.sh upgrade` | healthy on 4.0.3 | 6 s + 0 s (106 MB) + 57 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | pass (routes 29/29) | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded | |
+| rollback: stop, restore, start 4.0.2 | healthy, new occupancies, 0 ERROR | 5 s + 1 s + 53 s |
+
+As before, the only acceptance "failure" is `POST /login/webauthn/options` → 400 because dind is reached by IP.
+The `phone1` permission probe was skipped: the saved `/root/oscar-phone1-password.txt` no longer matches the
+`phone1` password in live's config (401 on the baseline too).
+
+**Live:** `/opt/oscar/oscar-4.0.3-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/
+`secrets/`/`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled,
+`OSCAR_GUI_UPDATE=disabled` kept). Images pre-built beside live. `config.json` saved to
+`/opt/oscar/snapshots/config.json.pre-v4.0.3-mjd948.1`.
+Outage 08:24:30–08:27:22 UTC (172 s): `oscar.sh stop` 6 s, snapshot `/opt/oscar/snapshots/pre-v4.0.3-mjd948.1`
+2 s (381 MB), `oscar.sh upgrade` 164 s (Patrol 1's RS-350 is still off, which slows the start). The upgrade
+re-pointed the sandbox and usb-backup units itself.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before
+(4 portal lanes online with video; Patrol 1 offline before and after); `check-event-log-paging`,
+`check-gateway-routes` 29/29 and `archive verify` pass; 0 "mutable and immutable". The only ERROR lines are
+Patrol 1's RPM retrying its offline site simulator (plus its WebID subscription failing for the same reason).
+
+**Rollback** (only together with the snapshot; anything recorded on 4.0.3 since 08:27 is lost):
+```bash
+cd /opt/oscar/oscar-4.0.3-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.0.3-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.0.2-mjd948.1 && bash oscar.sh start
+```
+Then point the usb-backup agent/status and sandbox agent units back at the 4.0.2-mjd948.1 dir and `systemctl daemon-reload`.
