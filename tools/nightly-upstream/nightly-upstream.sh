@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly ORNL catch-up: if ORNL has published a release that our rollin branches do not contain
+# Nightly ORNL catch-up: if ORNL has published a release that our main branches do not contain
 # yet, run Claude Code headless with RUNBOOK.md (merge, test, build, rehearse, deploy, roll back on
 # failure), then email the summary. Nights with nothing new exit silently and never start Claude.
 #
@@ -78,19 +78,19 @@ git fetch -q --no-tags origin "+refs/heads/*:refs/remotes/origin/*" "refs/tags/$
   && git fetch -q my-fork || { log "git fetch failed"; exit 1; }
 git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null || { log "tag $TAG not fetched"; exit 1; }
 
-# Our fork's rollin tip: a release that failed against one tip is tried again once rollin moves
+# Our fork's main tip: a release that failed against one tip is tried again once main moves
 # (a fix pushed, a branch merged), instead of never again.
-FORK_TIP=$(git rev-parse my-fork/ornl-3.11-rollin)
+FORK_TIP=$(git rev-parse my-fork/main)
 if [ -z "$FORCE_TAG" ]; then
-  if git merge-base --is-ancestor "refs/tags/$TAG" my-fork/ornl-3.11-rollin; then
-    log "$TAG is already in ornl-3.11-rollin; nothing to do"; exit 0
+  if git merge-base --is-ancestor "refs/tags/$TAG" my-fork/main; then
+    log "$TAG is already in main; nothing to do"; exit 0
   fi
   last=$(grep "^$TAG " "$STATE_DIR/attempted" 2>/dev/null | tail -1)
   if [ -n "$last" ]; then
     if [ "$(echo "$last" | awk '{print $4}')" = "$FORK_TIP" ]; then
-      log "$TAG was already attempted against this rollin tip ($last); rerun with --force-tag"; exit 0
+      log "$TAG was already attempted against this main tip ($last); rerun with --force-tag"; exit 0
     fi
-    log "$TAG was attempted before ($last), but rollin has moved since; trying again"
+    log "$TAG was attempted before ($last), but main has moved since; trying again"
   fi
 fi
 
@@ -113,23 +113,23 @@ pct=$(df --output=pcent / | tail -1 | tr -dc 0-9)
 [ -e "$MAINTENANCE_LOCK" ] && skip_reason="maintenance lock $MAINTENANCE_LOCK is present"
 ls_before=$(live_status)
 case $ls_before in healthy*) ;; *) [ -n "$skip_reason" ] || skip_reason="live is not healthy before starting ($ls_before)";; esac
-# The nightly checkout belongs to this job alone: reset it to the fork's rollin tips, unless it
+# The nightly checkout belongs to this job alone: reset it to the fork's main tips, unless it
 # holds commits that never reached the fork (a deploy whose push failed); those need a human.
 unpushed=""
 for p in . include/osh-core include/osh-oakridge-modules web/oscar-viewer; do
-  n=$(git -C "$p" rev-list --count my-fork/ornl-3.11-rollin..ornl-3.11-rollin 2>/dev/null || echo 0)
+  n=$(git -C "$p" rev-list --count my-fork/main..main 2>/dev/null || echo 0)
   [ "$n" = 0 ] || unpushed="$unpushed $p($n)"
 done
 if [ -n "$unpushed" ]; then
   [ -n "$skip_reason" ] || skip_reason="the nightly checkout has commits that were never pushed to GitHub:$unpushed"
 elif [ -z "$skip_reason" ]; then
-  git merge --abort 2>/dev/null; git checkout -q -f ornl-3.11-rollin && git reset -q --hard my-fork/ornl-3.11-rollin
+  git merge --abort 2>/dev/null; git checkout -q -f main && git reset -q --hard my-fork/main
   git submodule update -q --init --force
   for p in include/osh-core include/osh-oakridge-modules web/oscar-viewer; do
     git -C "$p" merge --abort 2>/dev/null
-    git -C "$p" checkout -q -f -B ornl-3.11-rollin my-fork/ornl-3.11-rollin
+    git -C "$p" checkout -q -f -B main my-fork/main
   done
-  [ "$(git rev-parse HEAD)" = "$(git rev-parse my-fork/ornl-3.11-rollin)" ] || skip_reason="could not reset the nightly checkout"
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse my-fork/main)" ] || skip_reason="could not reset the nightly checkout"
 fi
 if [ -n "$skip_reason" ]; then
   log "skipping: $skip_reason"

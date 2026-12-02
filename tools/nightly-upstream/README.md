@@ -1,13 +1,13 @@
 # Nightly ORNL catch-up
 
 Every night at 3:00 am US Eastern, a systemd timer (`oscar-nightly-upstream.timer`) checks
-whether ORNL has published an OSCAR release that `ornl-3.11-rollin` doesn't contain yet.
+whether ORNL has published an OSCAR release that `main` doesn't contain yet.
 - **Nothing new:** it exits in about a second. No Claude, no email.
 - **A new release:** it runs Claude Code headless with [RUNBOOK.md](RUNBOOK.md): merge, test,
   build, rehearse in dind, deploy, then roll back automatically if live isn't healthy. It then
   emails the summary.
 - **A merge conflict:** Claude resolves it on a `nightly/<tag>` branch (RUNBOOK step 2b), and the
-  result must pass the same tests, rehearsal and health gate. If live runs a build rollin lacks
+  result must pass the same tests, rehearsal and health gate. If live runs a build main lacks
   (the phone lanes), Claude merges that branch first. It stops only on conflicts it can't resolve
   with confidence (migrations, storage, auth, the setup script's upgrade logic), and pushes the
   `nightly/<tag>` branches so the work isn't lost.
@@ -37,18 +37,20 @@ bash install.sh              # installs/updates the script, runbook and timer (r
 | dry run (no deploy, no push) | `oscar-nightly-upstream --no-deploy --force-tag v3.12.2` |
 | retry a release that failed | `oscar-nightly-upstream --force-tag vX.Y.Z` |
 | logs | `/var/log/oscar-nightly/<run>/` (`wrapper.log`, `claude.jsonl`, `summary.md`) |
-| releases already tried | `/var/lib/oscar-nightly/attempted` (a tag is tried once per rollin tip: push a fix or merge a branch into rollin and the next night tries it again) |
+| releases already tried | `/var/lib/oscar-nightly/attempted` (a tag is tried once per main tip: push a fix or merge a branch into main and the next night tries it again) |
 
 ## Fork-first changes (our own fixes and features)
-On 2026-11-28 the `ornl-3.11-rollin` branches were re-synced to ORNL 3.12.2. They now equal ORNL
+On 2026-11-28 the `main` branches were re-synced to ORNL 3.12.2. They now equal ORNL
 plus our tools and a short list of our own changes. The user tests those on live before
-offering them to ORNL. The branch name stayed, to keep this job, `.gitmodules` and old tags
-working.
+offering them to ORNL. Until 2026-12-02 the branch was called `ornl-3.11-rollin`; it is now `main` in all four forks
+(oscar, osh-core, osh-oakridge-modules, oscar-viewer), and the fork's stale copy of ORNL's `main`
+is `ornl-main`. Tags and old commit messages keep the old name. "ORNL's `main`" below means
+`origin/main`, not ours.
 
 1. **Start from ORNL.** Create the change on its own branch in the submodule it belongs to,
    started from ORNL's latest `main` (`OSCAR` in osh-core): `fix/<topic>` or `feat/<topic>`.
    Push it to `my-fork`. Starting from ORNL keeps a later PR clean.
-2. **Test it on live.** Merge the branch into `ornl-3.11-rollin` with `--no-ff`, bump the
+2. **Test it on live.** Merge the branch into `main` with `--no-ff`, bump the
    submodule pin in the parent, then build, rehearse and deploy it as `v<ver>-mjd948.N`. The
    user tests it there.
 3. **Offer it to ORNL** only when the user says so: open the PR from the same branch, rebased

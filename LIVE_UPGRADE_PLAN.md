@@ -937,3 +937,11 @@ cd /opt/oscar/oscar-4.0.3-mjd948.1 && bash oscar.sh start
 ```
 Then point the usb-backup agent/status and sandbox agent units back at the 4.0.3-mjd948.1 dir and run
 `systemctl daemon-reload`.
+
+## Branch rename: `ornl-3.11-rollin` is now `main` (2026-12-02)
+The working branch `ornl-3.11-rollin` was renamed to `main` in all four forks (mjd948/oscar, osh-core,
+osh-oakridge-modules, oscar-viewer), and `main` is now the default branch in each. The forks' old `main`
+branches, untouched copies of ORNL `main` from 2026-11-16 with none of our commits, were renamed to
+`ornl-main`. osh-core's `master` (ORNL's 2025 line) is unchanged. `.gitmodules` and the nightly job now
+follow `main`. The sections above and the release tags keep the old name as history. Live is unaffected:
+nothing was rebuilt or restarted.

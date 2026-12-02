@@ -1,12 +1,14 @@
 # OSCAR nightly upstream runbook
 
-Goal: bring ORNL release `RELEASE_TAG` into our `ornl-3.11-rollin` branches. Test it, build it,
+Goal: bring ORNL release `RELEASE_TAG` into our `main` branches. Test it, build it,
 rehearse it beside live, deploy it, and roll back if live is not healthy. Then report.
 
-The branch keeps its old name, but it follows ORNL's current line (3.12 and later). Since the
+`main` here always means **our fork's** `main` (`my-fork/main`; it was called `ornl-3.11-rollin`
+until 2026-12-02). ORNL's own `main` is `origin/main`; the fork keeps a stale copy of it as
+`ornl-main`, which nothing uses. Our `main` follows ORNL's current line. Since the
 2026-11-28 re-sync it equals ORNL plus our tools and a few **fork-first** changes: our own fixes
 and features that the user is testing on live before they become ORNL PRs. They live on topic
-branches (`fix/*`, `feat/*`, based on ORNL `main`) merged into rollin. See the README.
+branches (`fix/*`, `feat/*`, based on ORNL's `origin/main`) merged into our `main`. See the README.
 
 The person who reads your summary is not a developer. Write `summary.md` in plain language:
 what changed for them, what was done, and whether they need to do anything.
@@ -15,7 +17,7 @@ what changed for them, what was done, and whether they need to do anything.
 - **Push only to `my-fork`.** Never push to `origin` (ORNL). Never force-push. Never run
   `git submodule sync`.
 - **Do all merge work on a work branch, `nightly/RELEASE_TAG`,** in each repo you change (parent,
-  osh-core, modules, viewer), started from `ornl-3.11-rollin`. `ornl-3.11-rollin` moves only in
+  osh-core, modules, viewer), started from `main`. `main` moves only in
   step 8, by fast-forward to the work branch, and only after the tests, the rehearsal and the
   live health gate all passed.
 - **You resolve conflicts yourself** (step 2b), then prove the result with the same tests,
@@ -24,7 +26,7 @@ what changed for them, what was done, and whether they need to do anything.
   Never "resolve" by dropping a whole side without checking what it carried.
 - **Never lose a feature live has.** Whatever build live runs must be contained in what you deploy
   (step 1, "Live build check"). The phone lanes (`feat/phone-detector-4.0`) are the example: 4.0.1
-  stopped because live ran them and rollin did not have them.
+  stopped because live ran them and main did not have them.
 - **Leave these alone:** Docker data volumes (`oscar_oscar_state`, `oscar_postgres_data`), the
   admin password, `.env` secrets, and `/srv/oscar-3.5-archive`. Never delete a release dir that
   live or the rollback target uses.
@@ -41,7 +43,7 @@ what changed for them, what was done, and whether they need to do anything.
 - **On anything this runbook does not cover, or a step you can't make pass: stop safely and
   report.** Don't improvise on live. A stop means:
   - live still runs the version it ran before (or was rolled back to it),
-  - `ornl-3.11-rollin` is not pushed. If you made merge or conflict commits, push the
+  - `main` is not pushed. If you made merge or conflict commits, push the
     `nightly/RELEASE_TAG` branches to `my-fork` (no force) so a person can pick up from them, and
     name them in the summary,
   - any rehearsal container is cleaned up.
@@ -62,10 +64,10 @@ what changed for them, what was done, and whether they need to do anything.
     `osh-fork-topology.md` and `oscar-311-scratch-stack.md`.
 
 ## Layout
-- **Parent repo:** `CHECKOUT` (the wrapper has already reset it to `my-fork/ornl-3.11-rollin`).
+- **Parent repo:** `CHECKOUT` (the wrapper has already reset it to `my-fork/main`).
 - **Submodules:**
   - `include/osh-core`, `include/osh-oakridge-modules` and `web/oscar-viewer`: on branch
-    `ornl-3.11-rollin`, with remotes `origin` = ORNL and `my-fork` = our fork.
+    `main`, with remotes `origin` = ORNL and `my-fork` = our fork.
   - `include/osh-addons` and `docs/video-guides`: just follow ORNL's pin.
 - **Live:** Compose project `oscar`, the newest release dir under `/opt/oscar/`, with containers
   `oscar-oscar-1`, `oscar-postgres-1` and `oscar-gateway-1`. Find the live dir with `docker inspect
@@ -96,14 +98,14 @@ what changed for them, what was done, and whether they need to do anything.
 - Find ORNL's submodule pins at `RELEASE_TAG`: `git ls-tree RELEASE_TAG include/ web/ docs/`.
   Per submodule, the ORNL side is that pinned commit.
 - For each of osh-core, modules, viewer and the parent, run
-  `git merge-tree --write-tree --name-only ornl-3.11-rollin <ornl side>`.
+  `git merge-tree --write-tree --name-only main <ornl side>`.
   - If every one is already an ancestor (nothing to merge) and NO_DEPLOY=0: status `error`,
     with a note saying "already merged", then stop.
-  - If NO_DEPLOY=1 (a dry run), skip to step 3 on the current rollin branches.
+  - If NO_DEPLOY=1 (a dry run), skip to step 3 on the current main branches.
 - **Live build check.** Find the commit live was built from: the parent tag named like the live
   dir (`v4.0.0-mjd948.2` for `/opt/oscar/oscar-4.0.0-mjd948.2`), else its `LIVE_UPGRADE_PLAN.md`
   entry, else the branch the summary of the last `deployed` run names. In each repo, check
-  `git merge-base --is-ancestor <live commit> my-fork/ornl-3.11-rollin`. When rollin lacks it:
+  `git merge-base --is-ancestor <live commit> my-fork/main`. When main lacks it:
   - find the `my-fork` branch that holds it (`git branch -r --contains <commit>`); for the phone
     lanes that is `feat/phone-detector-4.0` in the parent, modules and the viewer;
   - merge that branch into the work branch first (`git merge --no-ff`), before ORNL's release,
@@ -112,22 +114,22 @@ what changed for them, what was done, and whether they need to do anything.
     and say what you found. Never deploy something that may drop what live has.
 - **List the conflicts** for the summary. For each one:
   - the repo and file,
-  - our commits that touched it (`git log --oneline <merge-base>..ornl-3.11-rollin -- <file>`),
+  - our commits that touched it (`git log --oneline <merge-base>..main -- <file>`),
   - ORNL's commits that touched it, and whether ORNL's release notes mention the same change,
   - the fork-first branch it belongs to (`git branch -r --contains <our commit>` on `my-fork`).
 
 ### 2. Merge
-- In each repo, `git checkout -B nightly/RELEASE_TAG ornl-3.11-rollin`, then merge the live build's
+- In each repo, `git checkout -B nightly/RELEASE_TAG main`, then merge the live build's
   branch if step 1 found one.
 - In osh-core, modules and the viewer:
-  `git merge --no-ff <ornl side> -m "Merge ORNL <ver> (<repo> <short sha>) into ornl-3.11-rollin"`.
+  `git merge --no-ff <ornl side> -m "Merge ORNL <ver> (<repo> <short sha>) into main"`.
 - osh-addons and video-guides: check out ORNL's pinned commit.
 - Parent: run `git merge --no-ff RELEASE_TAG`. Then `git add` the five submodule paths at their new
   commits, and commit with a message that summarizes the ORNL release notes
   (`gh release view RELEASE_TAG -R ORNL/oscar`).
 - **Watch for silent losses.** A clean merge can still drop our work: on 3.11.15, `RS350Sensor`
   lost our `LocationOutput`. For each repo, compare
-  `git diff <ornl side> ornl-3.11-rollin --stat` before and after the merge. Every file where our
+  `git diff <ornl side> main --stat` before and after the merge. Every file where our
   diff from ORNL shrank sharply needs a look. A loss you can't explain means `tests-failed`.
 
 ### 2b. Resolve conflicts
@@ -156,7 +158,7 @@ Work one file at a time. Read both sides' commits (step 1 listed them) before to
 - In the summary, add a "Conflicts I resolved" section: per file, what clashed, what you kept, and
   the commit to look at.
 
-### 3. Test (stop on any failure that isn't allowlisted: status `tests-failed`; rollin is not pushed)
+### 3. Test (stop on any failure that isn't allowlisted: status `tests-failed`; main is not pushed)
 - **Viewer** (`web/oscar-viewer`):
   - `npm ci`, `npm run lint`, `npx tsc --noEmit` if a script for it exists
   - `npx cypress run --component --browser electron` (NOT the npm script; chrome isn't installed)
@@ -167,7 +169,7 @@ Work one file at a time. Read both sides' commits (step 1 listed them) before to
   still what the OSCAR-MIKE app sends, then runs the phone mock against the shared fixtures. A
   failure is `tests-failed`: name each difference in the summary in plain words ("ORNL renamed
   the adjudication field vehicleId; phone inspections would be refused until the app follows").
-  It says "skipped" until the phone detector is merged into rollin; that is not a failure.
+  It says "skipped" until the phone detector is merged into main; that is not a failure.
 - **Release metadata:** `node tools/validate-release-metadata.js`, plus
   `node --test tools/update-version.test.js tools/collect-release-contributors.test.js`.
 - **Gradle:** add `-Dorg.gradle.jvmargs=-Xmx2g --max-workers=2 --no-parallel` to every
@@ -311,8 +313,8 @@ but delete its images if disk is above 65%. The restore leaves the upgraded data
 - Add a section to `LIVE_UPGRADE_PLAN.md` in the style of the previous ones: what merged, the
   checks, the rehearsal table, the live times, and the exact rollback commands. Commit it as
   "Deploy ORNL <ver> to live (v<ver>-mjd948.N)". Tag the parent with `v<ver>-mjd948.N`.
-- Fast-forward `ornl-3.11-rollin` to `nightly/RELEASE_TAG` in each repo
-  (`git checkout ornl-3.11-rollin && git merge --ff-only nightly/RELEASE_TAG`). Push it in
+- Fast-forward `main` to `nightly/RELEASE_TAG` in each repo
+  (`git checkout main && git merge --ff-only nightly/RELEASE_TAG`). Push it in
   osh-core, modules and the viewer to `my-fork` first, then push the parent branch and tag. Also
   push the `nightly/RELEASE_TAG` branches, so the resolution commits are easy to find. If a push is rejected because it isn't a fast-forward (someone pushed in
   the meantime), don't force it: report it in the summary.
