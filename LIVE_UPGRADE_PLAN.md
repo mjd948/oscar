@@ -873,3 +873,67 @@ bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar
 cd /opt/oscar/oscar-4.0.2-mjd948.1 && bash oscar.sh start
 ```
 Then point the usb-backup agent/status and sandbox agent units back at the 4.0.2-mjd948.1 dir and `systemctl daemon-reload`.
+
+## Sign-out page for accounts with no web access: live deployment (2026-12-02)
+The live build before this was `/opt/oscar/oscar-4.0.3-mjd948.1` (tag `v4.0.3-mjd948.1`, deployed by the
+nightly job at 08:27 UTC). The only change is the modules merge of mjd948/osh-oakridge-modules#6
+(`04d79019`). In `BasicSessionAuthenticator`, a signed-in browser user whose roles grant no `fileserver[...]`
+permission (for example `phone1`, role `mobile-ingest`) now gets a small 403 page, "No web access for this
+account", with a "Sign out and switch user" button linking to `/logout`. Before, they got osh-addons' bare
+Jetty "HTTP ERROR 403 You do not have access to this resource" with no way out. Only HTML GETs outside
+`/sensorhub` are affected. Phone uploads under `/sensorhub` are unchanged, and no roles or permissions changed.
+
+- **Pins:** parent `abfe8a5` (rollin `bba7de6` + the modules pointer), modules `04d79019`. osh-core
+  `da4f1881e`, viewer `650cdc5`, osh-addons `51501f8b` and video-guides `d1d4f2f` are unchanged.
+- **Release:** `oscar-4.0.3-mjd948.2.zip`, SHA-256 `a19377816cfd5832…`. Compared with mjd948.1, only
+  `sensorhub-security-basic-session-1.0.1.jar` changed in content. Other jars differ by a byte or two
+  (build timestamps), and the viewer files are identical.
+- **Checks before the build:** gradle `:sensorhub-security-basic-session:test` (34, incl. `NoWebAccessPageTest`
+  4/4), `:sensorhub-service-bucket:test` (53), `:sensorhub-driver-phone:test` (18) and
+  `:sensorhub-service-oscar:test` (288, 14 skipped): 0 failures.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks; same version, so the baseline images were tagged
+`:4.0.3-mjd948.1` before the pre-build, as on live). `phone1`'s password was reset in the throwaway rehearsal
+copy only, so the account could be signed in as itself, with its real role and lane:
+
+| step | result | time |
+|---|---|---|
+| baseline 4.0.3-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video, Patrol 1 moving); phone1 GET `/` (HTML) → bare Jetty 403 | |
+| stop, snapshot, `oscar.sh upgrade` | healthy on 4.0.3-mjd948.2 | 5 s + 0 s (103 MB) + 62 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | pass (routes 29/29) | |
+| phone1 form sign-in, GET `/` with `Accept: text/html` | 403 `text/html; charset=utf-8`, title "No web access for this account", one `href="/logout"`, no Jetty text; `/index.html` the same | |
+| phone1 GET `/logout`, then `/` | 302 → `/login`; then 302 → `/login?continue=%2F` | |
+| phone1 lane and limits (Basic) | `mobile/PHONE1` 200; phone mock 25/25 live samples (lane `connected: true`); bucket list, reports, adjudication, sitemap, CS API all 403 as before | |
+| admin form sign-in, GET `/` | 200, OSCAR Viewer | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded | |
+| rollback: stop, restore, re-tag `:4.0.3-mjd948.1` → `:4.0.3`, start mjd948.1 | healthy, new occupancies, 0 ERROR; phone1 back to the bare 403 | 6 s + 0 s + 54 s |
+
+As before, the only acceptance and paging "failure" is `POST /login/webauthn/options` → 400 because dind is
+reached by IP.
+
+**Live:** `/opt/oscar/oscar-4.0.3-mjd948.2` from the zip (SHA-256 checked). `.env`, `.oscar-init-state`,
+`secrets/` and `tls/` were copied. `merge-env.py` changed nothing, and `-Xmx4g`, backups disabled and
+`OSCAR_GUI_UPDATE=disabled` were kept. Live's images were tagged `oscar:4.0.3-mjd948.1` /
+`oscar-postgis:4.0.3-mjd948.1` first. Images were pre-built beside live. `config.json` was saved to
+`/opt/oscar/snapshots/config.json.pre-v4.0.3-mjd948.2`.
+Outage 10:51:44–10:54:35 UTC (171 s): `oscar.sh stop` 6 s, snapshot `/opt/oscar/snapshots/pre-v4.0.3-mjd948.2`
+2 s (385 MB), `oscar.sh upgrade` 163 s (Patrol 1's RS-350 is still off, which slows the start). The upgrade
+re-pointed the sandbox and usb-backup units itself.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin form sign-in and viewer 200;
+the new `sensorhub-security-basic-session` jar (189034 bytes) is in the image. Acceptance is as before
+(4 portal lanes online with video; Patrol 1 offline before and after). `check-event-log-paging`,
+`check-gateway-routes` 29/29 and `archive verify` pass. There are 0 "mutable and immutable" lines. Gamma
+readings arrive on all four portal lanes, and new occupancies arrive. The only ERROR lines are Patrol 1's
+RPM retrying its offline site simulator (plus its WebID subscription failing for the same reason). The page
+itself was not probed on live, because live's `phone1` password is not on file. The rehearsal covered it.
+
+**Rollback** (only together with the snapshot; anything recorded since 10:54 is lost):
+```bash
+cd /opt/oscar/oscar-4.0.3-mjd948.2 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.0.3-mjd948.2 --archive-dir /opt/oscar/oscar-storage/archive
+docker tag oscar:4.0.3-mjd948.1 oscar:4.0.3 && docker tag oscar-postgis:4.0.3-mjd948.1 oscar-postgis:4.0.3
+cd /opt/oscar/oscar-4.0.3-mjd948.1 && bash oscar.sh start
+```
+Then point the usb-backup agent/status and sandbox agent units back at the 4.0.3-mjd948.1 dir and run
+`systemctl daemon-reload`.
