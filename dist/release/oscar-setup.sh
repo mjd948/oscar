@@ -26,6 +26,9 @@ case "$command_name" in
     rpm-proxy)
         exec bash "$script_dir/oscar-rpm-proxy.sh" "$@"
         ;;
+    ups)
+        exec bash "$script_dir/oscar-ups.sh" "$@"
+        ;;
     wizard|firstboot-wizard)
         exec bash "$script_dir/ubuntu/oscar-firstboot-wizard.sh" "$@"
         ;;
@@ -41,6 +44,7 @@ hostname_value=''
 timezone_value=''
 port_value=443
 tls_mode='self-signed'
+tls_mode_explicit=false
 certificate_path=''
 private_key_path=''
 tls_sans=()
@@ -97,6 +101,8 @@ OSCAR deployment administration
   sudo ./oscar.sh sandbox stop|reset|status
   sudo ./oscar.sh rpm-proxy configure --from-csv LANES_CSV [--mode port-map|virtual-ip] [--start]
   sudo ./oscar.sh rpm-proxy start|stop|restart|upgrade|status|logs|validate|disable
+  sudo ./oscar.sh ups configure [--driver auto|nut|apcupsd|sysfs] [--target TARGET] [--min-battery-pct 20] [--min-runtime-seconds 300]
+  sudo ./oscar.sh ups status|poll|shutdown|install-agent|remove-agent|simulate
   sudo ./oscar.sh archive status|verify
   sudo ./oscar.sh archive hold list
   sudo ./oscar.sh archive hold create --store-key KEY --id-scope INT (--generation UUID | --observation ID) --reason TEXT
@@ -119,7 +125,7 @@ while (($#)); do
         --hostname) hostname_value=${2:?missing hostname}; shift 2 ;;
         --timezone) timezone_value=${2:?missing timezone}; shift 2 ;;
         --port) port_value=${2:?missing port}; shift 2 ;;
-        --tls-mode) tls_mode=${2:?missing TLS mode}; shift 2 ;;
+        --tls-mode) tls_mode=${2:?missing TLS mode}; tls_mode_explicit=true; shift 2 ;;
         --certificate) certificate_path=${2:?missing certificate path}; shift 2 ;;
         --private-key) private_key_path=${2:?missing private-key path}; shift 2 ;;
         --tls-san) tls_sans+=("${2:?missing TLS subject alternative name}"); shift 2 ;;
@@ -151,6 +157,11 @@ done
     fail '--backup-mode must be disabled or single.'
 [[ -z $backup_directory_value || $backup_directory_value == /* ]] ||
     fail '--backup-dir must be an operator-selected safe absolute path.'
+[[ $tls_mode == self-signed || $tls_mode == import ]] ||
+    fail "Unsupported TLS mode: $tls_mode (use self-signed or import)."
+if [[ (-n $certificate_path || -n $private_key_path) && $tls_mode != import ]]; then
+    fail '--certificate and --private-key require --tls-mode import.'
+fi
 
 require_admin() {
     [[ ${EUID:-$(id -u)} -eq 0 ]] || fail 'Run this command as root (for example, with sudo).'
@@ -203,8 +214,11 @@ write_offline_verification_receipt() {
     local manifest_hash=$1 receipt="$script_dir/.bundle-verified"
     temporary_receipt=$(mktemp "$script_dir/.bundle-verified.tmp.XXXXXX") ||
         fail 'Could not create a private offline-verification receipt.'
-    cleanup_offline_receipt() { rm -f -- "$temporary_receipt"; }
-    trap cleanup_offline_receipt EXIT HUP INT TERM
+    cleanup_offline_receipt() { local rc=$?; set +e; trap '' HUP INT TERM; rm -f -- "$temporary_receipt"; return "$rc"; }
+    trap cleanup_offline_receipt EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     printf '%s\n' "$manifest_hash" >"$temporary_receipt"
     chmod 0644 "$temporary_receipt"
     sync_receipt_path "$temporary_receipt"
@@ -717,6 +731,14 @@ write_secret() {
     fi
 }
 
+# write_secret never replaces an existing file, so it cannot scrub the bootstrap password.
+# Overwrite in place rather than rename: the running oscar container bind-mounts this file.
+consume_bootstrap_admin_secret() {
+    local path="$script_dir/secrets/oscar-admin-password.txt"
+    [[ -f $path && ! -L $path ]] || fail "Deployment credential file is unsafe: $path"
+    printf '%s' '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.' >"$path"
+}
+
 assert_safe_creatable_directory_path() {
     local value=$1 remainder=${1#/} current='' component
     IFS='/' read -r -a components <<<"$remainder"
@@ -736,17 +758,18 @@ assert_deployment_paths_safe() {
     local directory leaf
     assert_safe_creatable_directory_path "$script_dir"
     [[ -d $script_dir && ! -L $script_dir ]] || fail "Release directory is unsafe: $script_dir"
-    for directory in "$script_dir/secrets" "$script_dir/tls"; do
+    for directory in "$script_dir/secrets" "$script_dir/tls" "$script_dir/ups"; do
         assert_safe_creatable_directory_path "$directory"
         if [[ -e $directory || -L $directory ]]; then
-            [[ -d $directory && ! -L $directory ]] || fail "Deployment credential directory is unsafe: $directory"
+            [[ -d $directory && ! -L $directory ]] || fail "Deployment directory is unsafe: $directory"
         fi
     done
     for leaf in "$script_dir/.env" "$script_dir/secrets/oscar-admin-password.txt" \
         "$script_dir/secrets/oscar-db-password.txt" "$script_dir/secrets/postgres-bootstrap-password.txt" \
         "$script_dir/secrets/backup-key.txt" "$script_dir/secrets/release-signing-pubkey.pem" \
         "$script_dir/release-signing-pubkey.pem" \
-        "$script_dir/tls/server.crt" "$script_dir/tls/server.key"; do
+        "$script_dir/tls/server.crt" "$script_dir/tls/server.key" \
+        "$script_dir/ups/status.json"; do
         if [[ -e $leaf || -L $leaf ]]; then
             [[ -f $leaf && ! -L $leaf ]] || fail "Deployment credential file is unsafe: $leaf"
         fi
@@ -790,6 +813,9 @@ allow_docker_desktop_bind_mount_access() {
     [[ $(uname -s) == Darwin ]] || return 0
     [[ -n ${SUDO_UID:-} && -n ${SUDO_GID:-} ]] || return 0
     chown "$SUDO_UID:$SUDO_GID" "$script_dir/secrets" "$script_dir/tls"
+    if [[ -d $script_dir/ups && ! -L $script_dir/ups ]]; then
+        chown "$SUDO_UID:$SUDO_GID" "$script_dir/ups"
+    fi
 }
 
 oscar_image() {
@@ -867,6 +893,101 @@ prepare_deployment_images() {
     ((${#missing[@]} == 0)) || fail "Required container images are unavailable: ${missing[*]}"
 }
 
+# Inspect existing tls/server.crt and tls/server.key in one sandboxed helper run.
+# Sets tls_inspect_* globals: parse_ok, origin (self-signed|ca-issued|unknown),
+# expired (true|false), key_match (true|false), subject, issuer, not_after, missing_sans.
+inspect_existing_tls_certificate() {
+    local tls_dir=$1 image=$2
+    shift 2
+    local output line key val
+    tls_inspect_parse_ok=false
+    tls_inspect_origin='unknown'
+    tls_inspect_expired=true
+    tls_inspect_key_match=false
+    tls_inspect_subject=''
+    tls_inspect_issuer=''
+    tls_inspect_not_after=''
+    tls_inspect_missing_sans=''
+
+    output=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir / --user 0:0 --entrypoint sh --volume "${tls_dir}:/tls:ro" "$image" -eu -c '
+            if [ ! -f /tls/server.crt ] || [ ! -f /tls/server.key ]; then
+                printf "CERT_PARSE=missing\n"
+                exit 0
+            fi
+            if ! openssl x509 -in /tls/server.crt -noout >/dev/null 2>&1; then
+                printf "CERT_PARSE=fail\n"
+                exit 0
+            fi
+            printf "CERT_PARSE=ok\n"
+            subject=$(openssl x509 -in /tls/server.crt -noout -subject -nameopt RFC2253 2>/dev/null | sed "s/^subject=[[:space:]]*//")
+            issuer=$(openssl x509 -in /tls/server.crt -noout -issuer -nameopt RFC2253 2>/dev/null | sed "s/^issuer=[[:space:]]*//")
+            not_after=$(openssl x509 -in /tls/server.crt -noout -enddate 2>/dev/null | sed "s/^notAfter=[[:space:]]*//")
+            printf "SUBJECT=%s\n" "$subject"
+            printf "ISSUER=%s\n" "$issuer"
+            printf "NOT_AFTER=%s\n" "$not_after"
+            # Treat any certificate with a non-empty issuer that differs from its subject
+            # (including RFC 5280 SAN-only certificates with an empty Subject DN) as CA-issued.
+            if [ -n "$issuer" ] && [ "$subject" = "$issuer" ]; then
+                printf "ORIGIN=self-signed\n"
+            elif [ -n "$issuer" ]; then
+                printf "ORIGIN=ca-issued\n"
+            else
+                printf "ORIGIN=unknown\n"
+            fi
+            if openssl x509 -in /tls/server.crt -noout -checkend 0 >/dev/null 2>&1; then
+                printf "EXPIRED=no\n"
+            else
+                printf "EXPIRED=yes\n"
+            fi
+            if openssl x509 -in /tls/server.crt -pubkey -noout >/tmp/cert.pub 2>/dev/null &&
+               openssl pkey -in /tls/server.key -pubout >/tmp/key.pub 2>/dev/null &&
+               cmp -s /tmp/cert.pub /tmp/key.pub; then
+                printf "KEY_MATCH=yes\n"
+            else
+                printf "KEY_MATCH=no\n"
+            fi
+            missing=""
+            for san in "$@"; do
+                [ -n "$san" ] || continue
+                case "$san" in
+                    *:*) check_flag=-checkip ;;
+                    *)
+                        if printf "%s" "$san" | grep -Eq "^([0-9]{1,3}\.){3}[0-9]{1,3}$"; then
+                            check_flag=-checkip
+                        else
+                            check_flag=-checkhost
+                        fi
+                        ;;
+                esac
+                res=$(openssl x509 -in /tls/server.crt -noout "$check_flag" "$san" 2>/dev/null || true)
+                case "$res" in
+                    *" does match certificate") ;;
+                    *)
+                        if [ -z "$missing" ]; then missing=$san; else missing="$missing,$san"; fi
+                        ;;
+                esac
+            done
+            printf "MISSING_SANS=%s\n" "$missing"
+        ' tls-inspect "$@") || return 1
+
+    while IFS= read -r line; do
+        key=${line%%=*}
+        val=${line#*=}
+        case "$key" in
+            CERT_PARSE) [[ $val == ok ]] && tls_inspect_parse_ok=true ;;
+            ORIGIN) tls_inspect_origin=$val ;;
+            EXPIRED) [[ $val == no ]] && tls_inspect_expired=false || tls_inspect_expired=true ;;
+            KEY_MATCH) [[ $val == yes ]] && tls_inspect_key_match=true || tls_inspect_key_match=false ;;
+            SUBJECT) tls_inspect_subject=$val ;;
+            ISSUER) tls_inspect_issuer=$val ;;
+            NOT_AFTER) tls_inspect_not_after=$val ;;
+            MISSING_SANS) tls_inspect_missing_sans=$val ;;
+        esac
+    done <<<"$output"
+    return 0
+}
+
 # Capability-free uid0 helpers use a neutral workdir rather than inheriting the
 # image-owned, mode-0700 OSCAR state workdir.
 initialize_tls() {
@@ -875,11 +996,25 @@ initialize_tls() {
     image=$(oscar_image)
 
     if [[ -e $cert && -e $key && $tls_mode == 'self-signed' ]]; then
-        if ! docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev --workdir / --user 0:0 --entrypoint openssl --volume "${tls_dir}:/tls:ro" "$image" \
-            x509 -in /tls/server.crt -noout -checkend 0 >/dev/null 2>&1; then
-            echo 'Existing self-signed TLS certificate has expired; regenerating a new 10-year certificate.'
-            rm -f "$cert" "$key"
+        inspect_existing_tls_certificate "$tls_dir" "$image" ||
+            fail 'Could not inspect the existing TLS certificate.'
+        if [[ $tls_inspect_parse_ok != true ]]; then
+            if $tls_mode_explicit; then
+                echo 'Existing TLS certificate is unreadable; regenerating a new 10-year self-signed certificate per explicit --tls-mode self-signed.'
+                rm -f "$cert" "$key"
+            else
+                fail 'Existing TLS certificate could not be parsed. Import a valid CA certificate (--tls-mode import --certificate FILE --private-key FILE) or pass --tls-mode self-signed explicitly to replace it.'
+            fi
+        elif [[ $tls_inspect_expired == true ]]; then
+            if [[ $tls_inspect_origin == 'self-signed' ]]; then
+                echo 'Existing self-signed TLS certificate has expired; regenerating a new 10-year certificate.'
+                rm -f "$cert" "$key"
+            elif $tls_mode_explicit; then
+                echo 'Existing CA-issued TLS certificate has expired; replacing with a new 10-year self-signed certificate per explicit --tls-mode self-signed.'
+                rm -f "$cert" "$key"
+            else
+                fail "Existing CA-issued TLS certificate (issuer: ${tls_inspect_issuer:-unknown}, notAfter: ${tls_inspect_not_after:-unknown}) has expired. Refusing to replace it silently with a self-signed certificate. Renew via '--tls-mode import --certificate FILE --private-key FILE' or pass '--tls-mode self-signed' explicitly to revert."
+            fi
         fi
     fi
 
@@ -928,6 +1063,219 @@ add_local_hosts_mapping() {
     is_ip_address "$name" && return
     grep -Eq "^[[:space:]]*127\.0\.0\.1[[:space:]].*\b${name//./\\.}\b" "$hosts_file" && return
     printf '\n127.0.0.1\t%s\t# OSCAR setup\n' "$name" >>"$hosts_file"
+}
+
+sync_local_firefox_tls_policy() {
+    local host=${1:-$(get_env_value OSCAR_HOSTNAME)}
+    local port=${2:-$(get_env_value OSCAR_HTTPS_PORT)}
+    local policies_dir=${OSCAR_FIREFOX_POLICIES_DIR:-/etc/firefox/policies}
+    local cert_src="$script_dir/tls/server.crt"
+    local should_sync=false url_host port_suffix='' console_url admin_url rc=0
+
+    if [[ -n ${OSCAR_FIREFOX_POLICIES_DIR:-} ]]; then
+        should_sync=true
+    elif [[ -f /etc/oscar/install-profile ]] && grep -Fq 'desktop' /etc/oscar/install-profile 2>/dev/null; then
+        should_sync=true
+    elif [[ -e /snap/firefox || -d /etc/firefox ]] || command -v firefox >/dev/null 2>&1; then
+        should_sync=true
+    fi
+    $should_sync || return 0
+
+    if [[ -L $cert_src || ! -f $cert_src ]]; then
+        printf 'WARNING: Refusing to sync local Firefox TLS policy: %s is missing, symlinked, or not a regular file.\n' "$cert_src" >&2
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf 'WARNING: python3 is unavailable; skipping local Firefox TLS policy sync.\n' >&2
+        return 0
+    fi
+
+    host=${host:-oscar.local}
+    port=${port:-443}
+    url_host=$(tls_url_host "$host")
+    [[ $port == 443 ]] || port_suffix=":${port}"
+    console_url="https://${url_host}${port_suffix}/"
+    admin_url="https://${url_host}${port_suffix}/sensorhub/admin"
+
+    python3 - "$cert_src" "$policies_dir" "$console_url" "$admin_url" <<'PY' || rc=$?
+import errno
+import json
+import os
+import pathlib
+import secrets
+import stat
+import sys
+
+
+class SymlinkRefusal(Exception):
+    pass
+
+
+def open_dir_nofollow(path_obj: pathlib.Path) -> int:
+    if path_obj.is_symlink():
+        raise SymlinkRefusal(f"Refusing symlink directory: {path_obj}")
+    return os.open(str(path_obj), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def atomic_write_regular(dir_fd: int, name: str, payload: bytes, mode: int, label: str) -> None:
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SymlinkRefusal(f"Refusing symlink or non-regular destination: {label}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".{name}.{secrets.token_hex(12)}.tmp"
+    fd = -1
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
+        os.write(fd, payload)
+        os.fsync(fd)
+        os.fchmod(fd, mode)
+        os.close(fd)
+        fd = -1
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise SymlinkRefusal(f"Refusing symlink or non-regular destination: {label}")
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+def main() -> int:
+    cert_src = pathlib.Path(sys.argv[1])
+    policies_dir = pathlib.Path(sys.argv[2])
+    console_url = sys.argv[3]
+    admin_url = sys.argv[4]
+
+    if cert_src.is_symlink() or not cert_src.is_file():
+        raise SymlinkRefusal(f"Refusing symlink or non-regular certificate source: {cert_src}")
+
+    src_fd = os.open(str(cert_src), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SymlinkRefusal(f"Refusing non-regular certificate source: {cert_src}")
+        cert_bytes = os.read(src_fd, max(1, st.st_size + 1))
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            cert_bytes += chunk
+    finally:
+        os.close(src_fd)
+
+    if policies_dir.is_symlink():
+        raise SymlinkRefusal(f"Refusing symlink policies directory: {policies_dir}")
+    policies_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    try:
+        os.chmod(policies_dir, 0o755)
+    except OSError:
+        pass
+
+    pol_dfd = open_dir_nofollow(policies_dir)
+    cert_dfd = -1
+    try:
+        certs_subdir = policies_dir / "certificates"
+        if certs_subdir.is_symlink():
+            raise SymlinkRefusal(f"Refusing symlink certificates directory: {certs_subdir}")
+        try:
+            os.mkdir("certificates", 0o755, dir_fd=pol_dfd)
+        except FileExistsError:
+            pass
+        cert_dfd = os.open("certificates", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pol_dfd)
+        try:
+            os.fchmod(cert_dfd, 0o755)
+        except OSError:
+            pass
+
+        cert_dst_path = str(policies_dir / "certificates" / "oscar-local.crt")
+        atomic_write_regular(cert_dfd, "oscar-local.crt", cert_bytes, 0o644, cert_dst_path)
+
+        existing = {}
+        try:
+            st = os.lstat("policies.json", dir_fd=pol_dfd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise SymlinkRefusal(f"Refusing symlink or non-regular destination: {policies_dir / 'policies.json'}")
+            rfd = os.open("policies.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=pol_dfd)
+            try:
+                raw = os.read(rfd, 1024 * 1024)
+            finally:
+                os.close(rfd)
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except FileNotFoundError:
+            pass
+        except (ValueError, UnicodeDecodeError):
+            existing = {}
+
+        policies = existing.get("policies")
+        if not isinstance(policies, dict):
+            policies = {}
+        certs_cfg = policies.get("Certificates")
+        if not isinstance(certs_cfg, dict):
+            certs_cfg = {}
+        install_list = certs_cfg.get("Install")
+        if not isinstance(install_list, list):
+            install_list = []
+        install_list = [item for item in install_list if isinstance(item, str) and item != cert_dst_path]
+        install_list.append(cert_dst_path)
+        certs_cfg["Install"] = install_list
+        policies["Certificates"] = certs_cfg
+        policies["OverrideFirstRunPage"] = ""
+        policies["DontCheckDefaultBrowser"] = True
+        policies["ManagedBookmarks"] = [
+            {"toplevel_name": "OSCAR"},
+            {"name": "OSCAR Console", "url": console_url},
+            {"name": "SensorHub Admin", "url": admin_url},
+        ]
+        existing["policies"] = policies
+        policy_bytes = (json.dumps(existing, indent=2) + "\n").encode("utf-8")
+        atomic_write_regular(pol_dfd, "policies.json", policy_bytes, 0o644, str(policies_dir / "policies.json"))
+    finally:
+        if cert_dfd != -1:
+            os.close(cert_dfd)
+        os.close(pol_dfd)
+    return 0
+
+
+try:
+    sys.exit(main())
+except SymlinkRefusal as exc:
+    sys.stderr.write(f"WARNING: {exc}\n")
+    sys.exit(2)
+except PermissionError as exc:
+    sys.stderr.write(f"WARNING: Could not write local Firefox TLS policy ({exc}); skipping.\n")
+    sys.exit(75)
+except OSError as exc:
+    if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        sys.stderr.write(f"WARNING: Could not write local Firefox TLS policy ({exc}); skipping.\n")
+        sys.exit(75)
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+        sys.stderr.write(f"WARNING: Refusing unsafe local Firefox TLS policy path ({exc}).\n")
+        sys.exit(2)
+    sys.stderr.write(f"WARNING: Local Firefox TLS policy sync failed ({exc}); skipping.\n")
+    sys.exit(75)
+PY
+    if ((rc == 0)); then
+        return 0
+    elif ((rc == 75)); then
+        return 0
+    else
+        return 1
+    fi
 }
 
 base_configured() {
@@ -985,6 +1333,14 @@ invoke_rpm_proxy_subcommand() {
     fi
     [[ -f $script_dir/oscar-rpm-proxy.sh ]] || return 0
     bash "$script_dir/oscar-rpm-proxy.sh" "$@"
+}
+
+invoke_ups_subcommand() {
+    if [[ ${OSCAR_STORAGE_TEST_MODE:-0} == 1 && ${OSCAR_UPS_TEST_ALLOW:-0} != 1 ]]; then
+        return 0
+    fi
+    [[ -f $script_dir/oscar-ups.sh ]] || return 0
+    bash "$script_dir/oscar-ups.sh" "$@"
 }
 
 stop_application_tier_ordered() {
@@ -1109,9 +1465,12 @@ export_host_support_bundle() {
 
     stage_dir=$(mktemp -d "${TMPDIR:-/tmp}/oscar-support-bundle.XXXXXX")
     raw_dir="$stage_dir/raw"
-    mkdir -p "$raw_dir/host" "$raw_dir/docker" "$raw_dir/logs" "$raw_dir/volume/module-logs" "$raw_dir/tls" "$raw_dir/archive"
-    cleanup_support_stage() { [[ -z ${stage_dir:-} ]] || rm -rf -- "$stage_dir"; }
-    trap cleanup_support_stage EXIT HUP INT TERM
+    mkdir -p "$raw_dir/host" "$raw_dir/docker" "$raw_dir/logs" "$raw_dir/volume/module-logs" "$raw_dir/tls" "$raw_dir/archive" "$raw_dir/ups"
+    cleanup_support_stage() { local rc=$?; set +e; trap '' HUP INT TERM; [[ -z ${stage_dir:-} ]] || rm -rf -- "$stage_dir"; return "$rc"; }
+    trap cleanup_support_stage EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     heading 'Collecting OSCAR host support bundle'
 
@@ -1149,6 +1508,9 @@ export_host_support_bundle() {
     fi
     if [[ -r $script_dir/.oscar-init-state && ! -L $script_dir/.oscar-init-state ]]; then
         cp "$script_dir/.oscar-init-state" "$raw_dir/host/init-state.txt" 2>/dev/null || true
+    fi
+    if [[ -f $script_dir/ups/status.json && ! -L $script_dir/ups/status.json && -r $script_dir/ups/status.json ]]; then
+        cp "$script_dir/ups/status.json" "$raw_dir/ups/status.json" 2>/dev/null || true
     fi
 
     if [[ -r $script_dir/tls/server.crt && ! -L $script_dir/tls/server.crt ]]; then
@@ -1494,6 +1856,14 @@ arch_status = raw_dir / "archive" / "status.txt"
 if arch_status.is_file() and arch_status.stat().st_size > 0:
     add_text_entry("archive/status.txt", arch_status.read_text(encoding="utf-8", errors="replace"))
 
+ups_status = raw_dir / "ups" / "status.json"
+if ups_status.is_file() and ups_status.stat().st_size > 0:
+    try:
+        ups_parsed = json.loads(ups_status.read_text(encoding="utf-8", errors="replace"))
+        entries["ups/status.json"] = (json.dumps(redact_json(ups_parsed), indent=2) + "\n").encode("utf-8")
+    except Exception:
+        add_text_entry("ups/status.json", ups_status.read_text(encoding="utf-8", errors="replace"))
+
 rpm_proxy_dir = raw_dir / "rpm-proxy"
 if rpm_proxy_dir.is_dir():
     for rpf in sorted(rpm_proxy_dir.iterdir()):
@@ -1608,7 +1978,8 @@ case "$command_name" in
         if [[ $target_backup_mode == single && -z $backup_directory_value ]]; then
             fail 'Fresh single-backup mode requires --backup-dir with a safe absolute path that does not overlap the release or archive roots.'
         fi
-        mkdir -p "$script_dir/secrets" "$script_dir/tls"
+        mkdir -p "$script_dir/secrets" "$script_dir/tls" "$script_dir/ups"
+        chmod 0755 "$script_dir/ups"
         allow_docker_desktop_bind_mount_access
         set_env_value OSCAR_VERSION "$(release_version)"
         set_env_value OSCAR_HTTPS_PORT "$port_value"
@@ -1640,6 +2011,7 @@ case "$command_name" in
         bash "$script_dir/oscar-storage.sh" prepare-directories
         initialize_tls "$hostname_value"
         protect_deployment_files
+        sync_local_firefox_tls_policy "$hostname_value" "$port_value" || true
         $add_hosts && add_local_hosts_mapping "$hostname_value"
         configured || fail 'Setup did not produce every required deployment file.'
         if ! $skip_start; then
@@ -1648,18 +2020,22 @@ case "$command_name" in
             finalize_pending_fresh_init
             harden_runtime_config_permissions
             if [[ ${OSCAR_KEEP_BOOTSTRAP_SECRET:-false} != true ]]; then
-                write_secret "$script_dir/secrets/oscar-admin-password.txt" '# CONSUMED_AT_INIT: Initial bootstrap password hashed into OSCAR state; manage accounts in OSCAR Viewer -> Users & Access.'
+                consume_bootstrap_admin_secret
                 protect_deployment_files
             fi
             [[ -f "$script_dir/oscar-usb-backup.sh" ]] && bash "$script_dir/oscar-usb-backup.sh" install-agent >/dev/null 2>&1 || true
             [[ -f "$script_dir/oscar-sandbox.sh" ]] && bash "$script_dir/oscar-sandbox.sh" install-agent >/dev/null 2>&1 || true
             [[ -f "$script_dir/oscar-update.sh" ]] && bash "$script_dir/oscar-update.sh" install-agent >/dev/null 2>&1 || true
+            invoke_ups_subcommand install-agent >/dev/null 2>&1 || true
         fi
         printf '\nOSCAR setup complete: https://%s:%s/sensorhub/admin\n' "$hostname_value" "$port_value"
         print_client_access_instructions
         ;;
     start)
         require_admin; require_supported_storage_host; require_docker; configured || fail 'Run init before starting OSCAR.'
+        assert_deployment_paths_safe
+        mkdir -p "$script_dir/ups" && chmod 0755 "$script_dir/ups"
+        allow_docker_desktop_bind_mount_access
         assert_deployment_volume_ownership
         assert_deployment_images_available
         compose up --detach --no-build --pull never --wait --wait-timeout 240
@@ -1669,6 +2045,7 @@ case "$command_name" in
         [[ -f "$script_dir/oscar-usb-backup.sh" ]] && bash "$script_dir/oscar-usb-backup.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-sandbox.sh" ]] && bash "$script_dir/oscar-sandbox.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-update.sh" ]] && bash "$script_dir/oscar-update.sh" install-agent >/dev/null 2>&1 || true
+        invoke_ups_subcommand install-agent >/dev/null 2>&1 || true
         invoke_remote_access_subcommand sync
         ;;
     stop)
@@ -1678,6 +2055,9 @@ case "$command_name" in
         ;;
     restart)
         require_admin; require_supported_storage_host; require_docker; configured || fail 'Run init before restarting OSCAR.'
+        assert_deployment_paths_safe
+        mkdir -p "$script_dir/ups" && chmod 0755 "$script_dir/ups"
+        allow_docker_desktop_bind_mount_access
         assert_deployment_volume_ownership
         assert_deployment_images_available
         stop_deployment_ordered
@@ -1688,6 +2068,7 @@ case "$command_name" in
         [[ -f "$script_dir/oscar-usb-backup.sh" ]] && bash "$script_dir/oscar-usb-backup.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-sandbox.sh" ]] && bash "$script_dir/oscar-sandbox.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-update.sh" ]] && bash "$script_dir/oscar-update.sh" install-agent >/dev/null 2>&1 || true
+        invoke_ups_subcommand install-agent >/dev/null 2>&1 || true
         invoke_remote_access_subcommand sync
         ;;
     status)
@@ -1698,6 +2079,7 @@ case "$command_name" in
             printf 'OSCAR URL: https://%s:%s/sensorhub/admin\n' "${local_hostname:-oscar.local}" "${local_port:-443}"
             invoke_remote_access_subcommand status || true
             invoke_rpm_proxy_subcommand status || true
+            invoke_ups_subcommand status || true
         fi
         ;;
     logs)
@@ -1718,21 +2100,51 @@ case "$command_name" in
         assert_deployment_paths_safe
         require_docker
         configured || fail 'Run init before refreshing the TLS certificate.'
+        if [[ (-n $certificate_path || -n $private_key_path) && $tls_mode != import ]]; then
+            fail '--certificate and --private-key require --tls-mode import.'
+        fi
         if [[ -z $hostname_value ]]; then
             hostname_value=$(get_env_value OSCAR_HOSTNAME)
             hostname_value=${hostname_value:-oscar.local}
         fi
         valid_hostname "$hostname_value" || fail "Invalid hostname or IP address: $hostname_value"
-        set_env_value OSCAR_HOSTNAME "$hostname_value"
         port_value=$(get_env_value OSCAR_HTTPS_PORT)
         port_value=${port_value:-443}
         resolve_tls_sans "$hostname_value"
+        # Protect CA-issued certificates before mutating .env or touching tls/ files.
+        if ! $tls_mode_explicit; then
+            inspect_existing_tls_certificate "$script_dir/tls" "$(oscar_image)" "${resolved_tls_sans[@]}" ||
+                fail 'Could not inspect the existing TLS certificate.'
+            if [[ $tls_inspect_parse_ok != true ]]; then
+                fail 'Existing TLS certificate could not be parsed. Import a replacement with --tls-mode import --certificate FILE --private-key FILE or pass --tls-mode self-signed explicitly.'
+            fi
+            if [[ $tls_inspect_origin == 'ca-issued' ]]; then
+                if [[ $tls_inspect_expired == true || $tls_inspect_key_match != true ]]; then
+                    ca_problems=()
+                    [[ $tls_inspect_expired == true ]] && ca_problems+=("certificate is expired (notAfter: ${tls_inspect_not_after:-unknown})")
+                    [[ $tls_inspect_key_match != true ]] && ca_problems+=("certificate public key does not match tls/server.key")
+                    ca_problem_summary=$(IFS='; '; printf '%s' "${ca_problems[*]}")
+                    fail "Existing CA-issued TLS certificate (issuer: ${tls_inspect_issuer:-unknown}) cannot be preserved because ${ca_problem_summary}. Refusing to overwrite a CA-issued certificate automatically. Renew with '--tls-mode import --certificate FILE --private-key FILE', or pass '--tls-mode self-signed' explicitly to revert to a self-signed certificate."
+                fi
+                printf 'Existing TLS certificate is CA-issued (issuer: %s, expires: %s); preserving it untouched.\n' \
+                    "${tls_inspect_issuer:-unknown}" "${tls_inspect_not_after:-unknown}"
+                if [[ -n $tls_inspect_missing_sans ]]; then
+                    printf 'WARNING: Existing CA-issued TLS certificate does not cover requested SAN(s): %s\n' "$tls_inspect_missing_sans" >&2
+                fi
+                printf 'To replace it with a renewed CA certificate, run:\n'
+                printf '  sudo ./oscar.sh refresh-tls --hostname %s --tls-mode import --certificate /path/to/fullchain.pem --private-key /path/to/privkey.pem\n' "$hostname_value"
+                printf 'To intentionally revert to a self-signed certificate, pass --tls-mode self-signed explicitly.\n'
+                exit 0
+            fi
+        fi
         tls_backup_tmp=$(mktemp -d "${TMPDIR:-/tmp}/oscar-tls-refresh.XXXXXX")
         chmod 0700 "$tls_backup_tmp"
         cp -f "$script_dir/tls/server.crt" "$tls_backup_tmp/server.crt"
         cp -f "$script_dir/tls/server.key" "$tls_backup_tmp/server.key"
         rm -f "$script_dir/tls/server.crt" "$script_dir/tls/server.key"
-        if ! initialize_tls "$hostname_value"; then
+        # Subshell: initialize_tls reports errors through fail (exit 1), which would otherwise
+        # end the whole script here and skip restoring the previous certificate and key.
+        if ! (initialize_tls "$hostname_value"); then
             cp -f "$tls_backup_tmp/server.crt" "$script_dir/tls/server.crt"
             cp -f "$tls_backup_tmp/server.key" "$script_dir/tls/server.key"
             protect_deployment_files
@@ -1740,7 +2152,9 @@ case "$command_name" in
             fail 'Failed to refresh TLS certificate; restored previous certificate/key.'
         fi
         rm -rf -- "$tls_backup_tmp"
+        set_env_value OSCAR_HOSTNAME "$hostname_value"
         protect_deployment_files
+        sync_local_firefox_tls_policy "$hostname_value" "$port_value" || true
         $add_hosts && add_local_hosts_mapping "$hostname_value"
         if compose ps --status running gateway 2>/dev/null | grep -q gateway; then
             compose up --detach --force-recreate --no-deps --no-build --pull never --wait gateway
@@ -1851,7 +2265,10 @@ case "$command_name" in
         if [[ $(configured_backup_mode) == single ]]; then
             [[ -e $script_dir/secrets/backup-key.txt ]] || write_secret "$script_dir/secrets/backup-key.txt" "$(random_password)$(random_password)"
         fi
+        mkdir -p "$script_dir/ups" && chmod 0755 "$script_dir/ups"
+        allow_docker_desktop_bind_mount_access
         protect_deployment_files
+        sync_local_firefox_tls_policy "$(get_env_value OSCAR_HOSTNAME)" "$(get_env_value OSCAR_HTTPS_PORT)" || true
         printf 'Preparing OSCAR %s\n' "$target_version"
         prepare_deployment_images
         bash "$script_dir/oscar-storage.sh" prepare-directories
@@ -1865,6 +2282,7 @@ case "$command_name" in
         [[ -f "$script_dir/oscar-usb-backup.sh" ]] && bash "$script_dir/oscar-usb-backup.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-sandbox.sh" ]] && bash "$script_dir/oscar-sandbox.sh" install-agent >/dev/null 2>&1 || true
         [[ -f "$script_dir/oscar-update.sh" ]] && bash "$script_dir/oscar-update.sh" install-agent >/dev/null 2>&1 || true
+        invoke_ups_subcommand install-agent >/dev/null 2>&1 || true
         if [[ -f $script_dir/offline-images.tar ]]; then
             invoke_remote_access_subcommand sync
         else

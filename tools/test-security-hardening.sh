@@ -82,7 +82,9 @@ run_verify_sig() {
         eval "$(sed -n "/^is_signed_updates_required()/,/^}/p" "$script_dir/oscar-update.sh")"
         eval "$(sed -n "/^resolve_signing_pubkey()/,/^}/p" "$script_dir/oscar-update.sh")"
         eval "$(sed -n "/^verify_release_signature()/,/^}/p" "$script_dir/oscar-update.sh")"
-        verify_release_signature "$zip_file" "$wt" "" "$wt/sig.log"
+        # Call it the way oscar-update.sh does (under "if !"), where errexit is suspended.
+        if verify_release_signature "$zip_file" "$wt" "" "$wt/sig.log"; then exit 0; fi
+        exit 1
     ' _ "$c4_deploy" "$zip_arg" "$req_env" "$pub_env"
 }
 
@@ -92,6 +94,14 @@ if run_verify_sig "$c4_zip" false "" >/dev/null 2>&1; then
     fail "Unsigned ZIP was accepted when release-signing-pubkey.pem is provisioned"
 fi
 pass "Unsigned ZIP rejected when release-signing-pubkey.pem is provisioned"
+
+# An unsafe pinned key (here a symlink) MUST fail closed, not be treated as "no key configured"
+ln -sf "$c4_deploy/secrets/release-signing-pubkey.pem" "$c4_deploy/pubkey-link.pem"
+if run_verify_sig "$c4_zip" false "$c4_deploy/pubkey-link.pem" >/dev/null 2>&1; then
+    fail "Unsigned ZIP was accepted when the pinned release signing key is an unsafe symlink"
+fi
+rm -f "$c4_deploy/pubkey-link.pem"
+pass "Unsafe (symlinked) pinned release signing key fails closed"
 
 # Tampered .sig MUST fail
 printf 'tampered-signature-bytes' >"$c4_zip.sig"
@@ -486,9 +496,9 @@ import pathlib, subprocess, sys, yaml
 ud = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 extract_cmd = next(
     c for c in ud["autoinstall"]["late-commands"]
-    if isinstance(c, str) and "<<'PYZ'" in c
+    if isinstance(c, str) and '<<"PYZ"' in c
 )
-snippet = extract_cmd.split("<<'PYZ'\n", 1)[1].split("\nPYZ", 1)[0]
+snippet = extract_cmd.split('<<"PYZ"\n', 1)[1].split("\nPYZ", 1)[0]
 snippet = snippet.replace('pathlib.Path("/target/srv/oscar")', 'pathlib.Path(sys.argv[2])')
 d = pathlib.Path(sys.argv[2])
 for name in ("traversal.zip", "absolute.zip", "symlink.zip"):
@@ -675,5 +685,624 @@ upd_sh = (repo / "dist/release/oscar-update.sh").read_text(encoding="utf-8")
 assert "unzip -q -DD" in upd_sh, "oscar-update.sh missing unzip -DD flag"
 PY
 pass "BuildKit stale-mtime defenses verified across build.gradle, oscar-setup.sh/.ps1, and oscar-update.sh"
+
+# ------------------------------------------------------------------------------
+# 9. CA-issued TLS certificate protection in refresh-tls & initialize_tls
+# ------------------------------------------------------------------------------
+echo "--- [TLS] CA-issued certificate guard in refresh-tls & initialize_tls ---"
+tls_root="$work_dir/tls-guard"
+tls_deploy="$tls_root/deploy"
+tls_ca="$tls_root/ca"
+tls_bin="$tls_root/bin"
+tls_docker_log="$tls_root/docker-runs.log"
+mkdir -p "$tls_deploy/secrets" "$tls_deploy/tls" "$tls_deploy/ups" "$tls_ca" "$tls_bin"
+
+cp "$repo_root/dist/release/oscar-setup.sh" "$tls_deploy/oscar-setup.sh"
+# Allow non-root execution inside unit test fixture only (leaving production logic intact).
+sed -i 's/require_admin() {/require_admin() { return 0;/' "$tls_deploy/oscar-setup.sh"
+chmod 0755 "$tls_deploy/oscar-setup.sh"
+
+cat >"$tls_deploy/.env.example" <<'EOF'
+OSCAR_VERSION=4.0.3
+EOF
+cat >"$tls_deploy/.env" <<EOF
+OSCAR_VERSION=4.0.3
+OSCAR_DEPLOYMENT_ID=11111111-2222-4333-8444-555555555555
+OSCAR_HOSTNAME=oscar-site.local
+OSCAR_HTTPS_PORT=443
+OSCAR_TIMEZONE=UTC
+OSCAR_ARCHIVE_DIR=$tls_root/storage/archive
+OSCAR_BACKUP_MODE=disabled
+OSCAR_BACKUP_DIR=$tls_root/storage/backups
+OSCAR_SECRETS_DIR=./secrets
+OSCAR_TLS_DIR=./tls
+OSCAR_BACKUP_KEY_FILE=./secrets/backup-key.txt
+EOF
+printf 'dummy-admin-pw-123456\n' >"$tls_deploy/secrets/oscar-admin-password.txt"
+printf 'dummy-db-pw-123456\n' >"$tls_deploy/secrets/oscar-db-password.txt"
+printf 'dummy-pg-pw-123456\n' >"$tls_deploy/secrets/postgres-bootstrap-password.txt"
+
+# Docker shim executing real host openssl/sh against bind-mounted /tls and /out
+cat >"$tls_bin/docker" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+    info) exit 0 ;;
+    compose)
+        shift
+        for arg in "\$@"; do
+            [[ \$arg == version ]] && exit 0
+            [[ \$arg == ps ]] && exit 1
+        done
+        exit 0
+        ;;
+    run)
+        printf 'docker-run\n' >>"$tls_docker_log"
+        shift
+        vol_tls='' vol_out='' entry=''
+        while ((\$#)); do
+            case "\$1" in
+                --rm|--interactive|-i|--read-only) shift ;;
+                --network|--cap-drop|--security-opt|--tmpfs|--workdir|--user) shift 2 ;;
+                --entrypoint) entry=\$2; shift 2 ;;
+                --volume)
+                    v=\$2; shift 2
+                    case "\$v" in
+                        *:/tls:ro|*:/tls) vol_tls=\${v%%:/tls*} ;;
+                        *:/out:ro|*:/out) vol_out=\${v%%:/out*} ;;
+                    esac
+                    ;;
+                *)
+                    # First non-option token is the image name
+                    shift
+                    break
+                    ;;
+            esac
+        done
+        shim_tmp=\$(mktemp -d "${work_dir}/shim-tmp.XXXXXX")
+        trap 'rm -rf -- "\$shim_tmp"' EXIT
+        if [[ \$entry == sh ]]; then
+            # Find -c script argument and rewrite /tls -> vol_tls, /tmp -> shim_tmp
+            args=()
+            expect_script=false
+            for a in "\$@"; do
+                if \$expect_script; then
+                    a=\${a//\/tmp/\$shim_tmp}
+                    a=\${a//\/tls/\$vol_tls}
+                    args+=("\$a")
+                    expect_script=false
+                elif [[ \$a == -c ]]; then
+                    args+=("\$a")
+                    expect_script=true
+                else
+                    args+=("\$a")
+                fi
+            done
+            sh "\${args[@]}"
+        elif [[ \$entry == openssl ]]; then
+            args=()
+            for a in "\$@"; do
+                a=\${a//\/tls/\$vol_tls}
+                a=\${a//\/out/\$vol_out}
+                args+=("\$a")
+            done
+            openssl "\${args[@]}"
+        else
+            exit 0
+        fi
+        ;;
+esac
+EOF
+chmod 0755 "$tls_bin/docker"
+
+# Generate test X.509 fixtures: CA, valid CA leaf, empty-Subject SAN-only CA leaf, expired CA leaf, valid & expired self-signed, mismatched key
+python3 - "$tls_ca" <<'PY'
+import pathlib, subprocess, sys
+ca = pathlib.Path(sys.argv[1])
+(ca / "index.txt").write_text("")
+(ca / "serial").write_text("01\n")
+(ca / "ca.cnf").write_text(f"""
+[ca]
+default_ca = myca
+[myca]
+dir = {ca}
+database = {ca}/index.txt
+serial = {ca}/serial
+new_certs_dir = {ca}
+certificate = {ca}/ca.crt
+private_key = {ca}/ca.key
+default_md = sha256
+policy = pol
+copy_extensions = copy
+unique_subject = no
+[pol]
+commonName = optional
+organizationName = optional
+""")
+def run(*cmd):
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+# Root CA
+run("openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","3650","-subj","/CN=Test Site CA/O=ORNL","-keyout",str(ca/"ca.key"),"-out",str(ca/"ca.crt"))
+
+# Valid CA-issued leaf covering oscar-site.local + 127.0.0.1
+run("openssl","req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=oscar-site.local","-addext","subjectAltName=DNS:oscar-site.local,IP:127.0.0.1","-keyout",str(ca/"valid-ca.key"),"-out",str(ca/"valid-ca.csr"))
+run("openssl","ca","-batch","-config",str(ca/"ca.cnf"),"-days","365","-in",str(ca/"valid-ca.csr"),"-out",str(ca/"valid-ca.crt"))
+
+# Valid CA-issued replacement leaf covering new-import.local + 127.0.0.1
+run("openssl","req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=new-import.local","-addext","subjectAltName=DNS:new-import.local,IP:127.0.0.1","-keyout",str(ca/"import-ca.key"),"-out",str(ca/"import-ca.csr"))
+run("openssl","ca","-batch","-config",str(ca/"ca.cnf"),"-days","365","-in",str(ca/"import-ca.csr"),"-out",str(ca/"import-ca.crt"))
+
+# RFC 5280 empty-Subject SAN-only CA-issued leaf
+run("openssl","req","-new","-newkey","rsa:2048","-nodes","-subj","/","-addext","subjectAltName=DNS:oscar-site.local,IP:127.0.0.1","-keyout",str(ca/"empty-subj-ca.key"),"-out",str(ca/"empty-subj-ca.csr"))
+run("openssl","ca","-batch","-config",str(ca/"ca.cnf"),"-days","365","-in",str(ca/"empty-subj-ca.csr"),"-out",str(ca/"empty-subj-ca.crt"))
+
+# Expired CA-issued leaf
+run("openssl","req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=oscar-site.local","-addext","subjectAltName=DNS:oscar-site.local,IP:127.0.0.1","-keyout",str(ca/"expired-ca.key"),"-out",str(ca/"expired-ca.csr"))
+run("openssl","ca","-batch","-config",str(ca/"ca.cnf"),"-startdate","20200101000000Z","-enddate","20210101000000Z","-in",str(ca/"expired-ca.csr"),"-out",str(ca/"expired-ca.crt"))
+
+# Unrelated private key (for key-mismatch check)
+run("openssl","genrsa","-out",str(ca/"wrong.key"),"2048")
+
+# Valid self-signed cert
+run("openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","365","-subj","/CN=oscar-site.local","-addext","subjectAltName=DNS:oscar-site.local,IP:127.0.0.1","-keyout",str(ca/"self.key"),"-out",str(ca/"self.crt"))
+
+# Expired self-signed cert (signed by its own key with same subject == issuer)
+(ca / "self-ca.cnf").write_text(f"""
+[ca]
+default_ca = selfca
+[selfca]
+dir = {ca}
+database = {ca}/index.txt
+serial = {ca}/serial
+new_certs_dir = {ca}
+certificate = {ca}/self.crt
+private_key = {ca}/self.key
+default_md = sha256
+policy = pol
+copy_extensions = copy
+unique_subject = no
+[pol]
+commonName = optional
+""")
+run("openssl","req","-new","-key",str(ca/"self.key"),"-subj","/CN=oscar-site.local","-addext","subjectAltName=DNS:oscar-site.local,IP:127.0.0.1","-out",str(ca/"expired-self.csr"))
+run("openssl","ca","-batch","-config",str(ca/"self-ca.cnf"),"-startdate","20200101000000Z","-enddate","20210101000000Z","-in",str(ca/"expired-self.csr"),"-out",str(ca/"expired-self.crt"))
+PY
+
+run_setup_tls() {
+    PATH="$tls_bin:$PATH" bash "$tls_deploy/oscar-setup.sh" "$@"
+}
+
+# 9a. --certificate without --tls-mode import fails fast without touching .env or tls/
+cp -f "$tls_ca/valid-ca.crt" "$tls_deploy/tls/server.crt"
+cp -f "$tls_ca/valid-ca.key" "$tls_deploy/tls/server.key"
+if run_setup_tls refresh-tls --certificate "$tls_ca/import-ca.crt" --private-key "$tls_ca/import-ca.key" --no-auto-network-sans --skip-hosts-entry >/dev/null 2>&1; then
+    fail "TLS: --certificate without --tls-mode import was not rejected"
+fi
+pass "TLS: --certificate/--private-key without --tls-mode import rejected fail-fast"
+
+# 9b. Valid CA-issued cert preserved untouched, single docker invocation, warns on uncovered SAN, .env NOT mutated!
+: >"$tls_docker_log"
+before_crt_sha=$(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}')
+before_env_sha=$(sha256sum "$tls_deploy/.env" | awk '{print $1}')
+ca_out=$(run_setup_tls refresh-tls --hostname other-host.local --no-auto-network-sans --skip-hosts-entry 2>&1)
+after_crt_sha=$(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}')
+after_env_sha=$(sha256sum "$tls_deploy/.env" | awk '{print $1}')
+[[ $before_crt_sha == "$after_crt_sha" ]] || fail "TLS: valid CA cert was overwritten!"
+[[ $before_env_sha == "$after_env_sha" ]] || fail "TLS: .env OSCAR_HOSTNAME was mutated before early CA exit!"
+[[ $ca_out == *"preserving it untouched"* && $ca_out == *"other-host.local"* ]] || fail "TLS: missing preservation/SAN warning: $ca_out"
+docker_calls=$(wc -l <"$tls_docker_log" | tr -d '[:space:]')
+[[ $docker_calls == 1 ]] || fail "TLS: expected exactly 1 sandboxed docker run for CA inspection, got $docker_calls"
+pass "TLS: valid CA-issued cert preserved in 1 docker run, warns on uncovered SAN, never mutates .env"
+
+# 9c. Empty-Subject RFC 5280 SAN-only CA cert detected as ca-issued & preserved
+cp -f "$tls_ca/empty-subj-ca.crt" "$tls_deploy/tls/server.crt"
+cp -f "$tls_ca/empty-subj-ca.key" "$tls_deploy/tls/server.key"
+before_crt_sha=$(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}')
+before_env_sha=$(sha256sum "$tls_deploy/.env" | awk '{print $1}')
+empty_out=$(run_setup_tls refresh-tls --hostname another.local --no-auto-network-sans --skip-hosts-entry 2>&1)
+[[ $(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}') == "$before_crt_sha" ]] || fail "TLS: empty-Subject CA cert was overwritten!"
+[[ $(sha256sum "$tls_deploy/.env" | awk '{print $1}') == "$before_env_sha" ]] || fail "TLS: .env mutated on empty-Subject CA early exit!"
+[[ $empty_out == *"CA-issued"* ]] || fail "TLS: empty-Subject CA cert not recognized as CA-issued: $empty_out"
+pass "TLS: RFC 5280 empty-Subject SAN-only CA-issued cert detected and preserved"
+
+# 9d. Expired CA-issued cert fails closed (nonzero) without mutating .env or tls/
+cp -f "$tls_ca/expired-ca.crt" "$tls_deploy/tls/server.crt"
+cp -f "$tls_ca/expired-ca.key" "$tls_deploy/tls/server.key"
+before_crt_sha=$(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}')
+before_env_sha=$(sha256sum "$tls_deploy/.env" | awk '{print $1}')
+if exp_out=$(run_setup_tls refresh-tls --hostname another.local --no-auto-network-sans --skip-hosts-entry 2>&1); then
+    fail "TLS: expired CA-issued cert should have failed closed, got: $exp_out"
+fi
+[[ $(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}') == "$before_crt_sha" ]] || fail "TLS: expired CA cert overwritten!"
+[[ $(sha256sum "$tls_deploy/.env" | awk '{print $1}') == "$before_env_sha" ]] || fail "TLS: .env mutated on expired CA failure!"
+pass "TLS: expired CA-issued cert fails closed without mutating .env or tls/"
+
+# 9e. Valid CA-issued cert with mismatched private key fails closed (nonzero) without mutating .env
+cp -f "$tls_ca/valid-ca.crt" "$tls_deploy/tls/server.crt"
+cp -f "$tls_ca/wrong.key" "$tls_deploy/tls/server.key"
+before_env_sha=$(sha256sum "$tls_deploy/.env" | awk '{print $1}')
+if mm_out=$(run_setup_tls refresh-tls --hostname another.local --no-auto-network-sans --skip-hosts-entry 2>&1); then
+    fail "TLS: mismatched CA key should have failed closed, got: $mm_out"
+fi
+[[ $(sha256sum "$tls_deploy/.env" | awk '{print $1}') == "$before_env_sha" ]] || fail "TLS: .env mutated on mismatched CA key failure!"
+pass "TLS: CA-issued cert with mismatched key fails closed without mutating .env"
+
+# 9f. Explicit --tls-mode import replaces CA cert and updates .env
+run_setup_tls refresh-tls --hostname new-import.local --tls-mode import --certificate "$tls_ca/import-ca.crt" --private-key "$tls_ca/import-ca.key" --no-auto-network-sans --skip-hosts-entry >/dev/null
+cmp -s "$tls_ca/import-ca.crt" "$tls_deploy/tls/server.crt" || fail "TLS: explicit --tls-mode import did not install new cert"
+grep -Fxq 'OSCAR_HOSTNAME=new-import.local' "$tls_deploy/.env" || fail "TLS: explicit --tls-mode import did not update OSCAR_HOSTNAME"
+pass "TLS: explicit --tls-mode import replaces CA cert and updates .env"
+
+# 9g. Explicit --tls-mode self-signed replaces CA cert with self-signed cert
+run_setup_tls refresh-tls --hostname reverted-self.local --tls-mode self-signed --no-auto-network-sans --skip-hosts-entry >/dev/null
+subj=$(openssl x509 -in "$tls_deploy/tls/server.crt" -noout -subject -nameopt RFC2253 | sed 's/^subject=[[:space:]]*//')
+iss=$(openssl x509 -in "$tls_deploy/tls/server.crt" -noout -issuer -nameopt RFC2253 | sed 's/^issuer=[[:space:]]*//')
+[[ $subj == "$iss" && $subj == "CN=reverted-self.local" ]] || fail "TLS: explicit --tls-mode self-signed did not generate self-signed cert (subj=$subj iss=$iss)"
+grep -Fxq 'OSCAR_HOSTNAME=reverted-self.local' "$tls_deploy/.env" || fail "TLS: explicit --tls-mode self-signed did not update OSCAR_HOSTNAME"
+pass "TLS: explicit --tls-mode self-signed replaces CA cert and updates .env"
+
+# 9h. Self-signed cert refreshes cleanly without --tls-mode flag
+before_self_sha=$(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}')
+run_setup_tls refresh-tls --hostname refreshed-self.local --no-auto-network-sans --skip-hosts-entry >/dev/null
+[[ $(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}') != "$before_self_sha" ]] || fail "TLS: self-signed cert was not refreshed"
+grep -Fxq 'OSCAR_HOSTNAME=refreshed-self.local' "$tls_deploy/.env" || fail "TLS: self-signed refresh did not update OSCAR_HOSTNAME"
+pass "TLS: existing self-signed cert refreshes normally without --tls-mode"
+
+# 9i. initialize_tls (init re-run) refuses to silently delete expired CA-issued cert, but regenerates expired self-signed cert
+cp -f "$tls_ca/expired-ca.crt" "$tls_deploy/tls/server.crt"
+cp -f "$tls_ca/expired-ca.key" "$tls_deploy/tls/server.key"
+if PATH="$tls_bin:$PATH" bash -euo pipefail -c '
+    script_dir=$1
+    tls_mode=self-signed
+    tls_mode_explicit=false
+    resolved_tls_sans=(oscar-site.local)
+    fail() { printf "ERROR: %s\n" "$*" >&2; exit 1; }
+    eval "$(sed -n "/^is_ip_address()/,/^}/p" "$2")"
+    eval "$(sed -n "/^tls_san_extension()/,/^}/p" "$2")"
+    eval "$(sed -n "/^oscar_image()/,/^}/p" "$2")"
+    eval "$(sed -n "/^inspect_existing_tls_certificate()/,/^}/p" "$2")"
+    eval "$(sed -n "/^initialize_tls()/,/^}/p" "$2")"
+    initialize_tls oscar-site.local
+' _ "$tls_deploy" "$tls_deploy/oscar-setup.sh" >/dev/null 2>&1; then
+    fail "TLS: initialize_tls silently replaced expired CA-issued cert without explicit --tls-mode self-signed!"
+fi
+cmp -s "$tls_ca/expired-ca.crt" "$tls_deploy/tls/server.crt" || fail "TLS: initialize_tls deleted expired CA-issued cert!"
+
+cp -f "$tls_ca/expired-self.crt" "$tls_deploy/tls/server.crt"
+cp -f "$tls_ca/self.key" "$tls_deploy/tls/server.key"
+PATH="$tls_bin:$PATH" bash -euo pipefail -c '
+    script_dir=$1
+    tls_mode=self-signed
+    tls_mode_explicit=false
+    resolved_tls_sans=(oscar-site.local)
+    fail() { printf "ERROR: %s\n" "$*" >&2; exit 1; }
+    eval "$(sed -n "/^is_ip_address()/,/^}/p" "$2")"
+    eval "$(sed -n "/^tls_san_extension()/,/^}/p" "$2")"
+    eval "$(sed -n "/^oscar_image()/,/^}/p" "$2")"
+    eval "$(sed -n "/^inspect_existing_tls_certificate()/,/^}/p" "$2")"
+    eval "$(sed -n "/^initialize_tls()/,/^}/p" "$2")"
+    initialize_tls oscar-site.local
+' _ "$tls_deploy" "$tls_deploy/oscar-setup.sh" >/dev/null
+openssl x509 -in "$tls_deploy/tls/server.crt" -noout -checkend 0 >/dev/null 2>&1 || fail "TLS: initialize_tls did not regenerate expired self-signed cert"
+pass "TLS: initialize_tls protects expired CA-issued certs while regenerating expired self-signed certs"
+
+# ------------------------------------------------------------------------------
+# 10. Year-10 O(N) batched archive_verify & audit_archive_filesystem
+# ------------------------------------------------------------------------------
+echo "--- [Storage] Fast O(N) batched archive_verify & audit_archive_filesystem ---"
+arch_root="$work_dir/archive-scale"
+arch_dir="$arch_root/archive dir"
+mkdir -p "$arch_dir"
+printf 'storage-root-marker\n' >"$arch_dir/.oscar-storage-root"
+
+arch_catalog_verify="$arch_root/verify-catalog.txt"
+arch_catalog_paths="$arch_root/audit-paths.txt"
+
+# Build 2,000 synthetic generation triplets (6,000 real files, 8,000 catalog rows)
+python3 - "$arch_dir" "$arch_catalog_verify" "$arch_catalog_paths" <<'PY'
+import hashlib, pathlib, sys
+
+arch_dir = pathlib.Path(sys.argv[1])
+verify_out = pathlib.Path(sys.argv[2])
+paths_out = pathlib.Path(sys.argv[3])
+
+days = [f"2026-10-{(d % 28) + 1:02d}" for d in range(20)]
+profiles = ["RAW_EVENTS", "RAW_TELEMETRY"]
+for day in days:
+    for prof in profiles:
+        (arch_dir / "datasets" / "observations" / f"date={day}" / f"profile={prof}").mkdir(parents=True, exist_ok=True)
+
+us = "\x1f"
+verify_lines = []
+path_lines = []
+
+for idx in range(2000):
+    gen_id = f"{idx:08x}-1111-4111-8111-{idx:012x}"
+    day = days[idx % len(days)]
+    prof = profiles[idx % len(profiles)]
+    base = f"datasets/observations/date={day}/profile={prof}/generation-{gen_id}"
+    specs = [
+        ("OBSERVATIONS_PARQUET", f"{base}.parquet", f"pq-{idx}\n".encode()),
+        ("GENERATION_MANIFEST", f"{base}.manifest.json", f"{{\"id\":\"{gen_id}\"}}\n".encode()),
+        ("DATASTREAM_SCHEMAS", f"{base}.schemas.json.gz", f"sc-{idx}\n".encode()),
+    ]
+    shas = {}
+    for kind, rel, payload in specs:
+        (arch_dir / rel).write_bytes(payload)
+        shas[kind] = hashlib.sha256(payload).hexdigest()
+        path_lines.append(rel)
+    pq_rel = specs[0][1]
+    pq_sha = shas["OBSERVATIONS_PARQUET"]
+    mf_rel = specs[1][1]
+    for kind, rel, _ in specs:
+        verify_lines.append(us.join([
+            "REQUIRED", gen_id, kind, "1", "ACTIVE", rel, shas[kind], pq_rel, pq_sha, mf_rel
+        ]))
+    verify_lines.append(us.join([
+        "RELATIONAL", gen_id, "ID_BLOCK_AND_SCHEMAS", "1", "MATCH", "1", "", pq_rel, pq_sha, mf_rel
+    ]))
+
+verify_out.write_text("\n".join(verify_lines) + "\n", encoding="utf-8")
+paths_out.write_text("\n".join(path_lines) + "\n", encoding="utf-8")
+PY
+
+run_archive_verify_fixture() {
+    local mode=${1:-reject-partials}
+    local verify_file=${2:-$arch_catalog_verify}
+    local paths_file=${3:-$arch_catalog_paths}
+    bash -euo pipefail -c '
+        storage_script=$1; test_archive=$2; mode=$3; verify_file=$4; paths_file=$5
+        set -- help; source "$storage_script" >/dev/null
+        archive_dir=$test_archive
+        require_configured() { :; }
+        psql_admin() {
+            local query=${!#}
+            case $query in
+                *"oscar_archive_stream_set"*) printf "0\n" ;;
+                *"CROSS JOIN required"*) cat "$verify_file" ;;
+                *"SELECT relative_path FROM oscar_archive_object"*) cat "$paths_file" ;;
+                *) return 0 ;;
+            esac
+        }
+        archive_verify "$mode"
+    ' _ "$repo_root/dist/release/oscar-storage.sh" "$arch_dir" "$mode" "$verify_file" "$paths_file"
+}
+
+run_archive_audit_fixture() {
+    local reject_partials=${1:-false}
+    local paths_file=${2:-$arch_catalog_paths}
+    bash -euo pipefail -c '
+        storage_script=$1; test_archive=$2; reject_partials=$3; paths_file=$4
+        set -- help; source "$storage_script" >/dev/null
+        archive_dir=$test_archive
+        psql_admin() { cat "$paths_file"; }
+        audit_archive_filesystem "$reject_partials"
+    ' _ "$repo_root/dist/release/oscar-storage.sh" "$arch_dir" "$reject_partials" "$paths_file"
+}
+
+# 10a. Scale benchmark: 2,000 generations (6,000 files + spaces in archive_dir) completes in seconds
+scale_start_ns=$(date +%s%N)
+run_archive_verify_fixture reject-partials >/dev/null
+scale_end_ns=$(date +%s%N)
+scale_ms=$(( (scale_end_ns - scale_start_ns) / 1000000 ))
+(( scale_ms < 15000 )) || fail "Storage: 2,000-generation (6,000-file) archive_verify took ${scale_ms}ms (>= 15000ms)"
+pass "Storage: 2,000-generation (6,000-file) batched archive_verify + audit passed in ${scale_ms}ms (with space in archive_dir)"
+
+sample_pq="$arch_dir/datasets/observations/date=2026-10-01/profile=RAW_EVENTS/generation-00000000-1111-4111-8111-000000000000.parquet"
+sample_mf="$arch_dir/datasets/observations/date=2026-10-01/profile=RAW_EVENTS/generation-00000000-1111-4111-8111-000000000000.manifest.json"
+sample_pq_bak="$arch_root/sample.parquet.bak"
+sample_mf_bak="$arch_root/sample.manifest.bak"
+cp -f "$sample_pq" "$sample_pq_bak"
+cp -f "$sample_mf" "$sample_mf_bak"
+
+# 10b. Corrupted SHA-256 byte must fail closed
+printf 'corrupted-bytes\n' >"$sample_pq"
+if bad_sha_out=$(run_archive_verify_fixture reject-partials 2>&1); then
+    fail "Storage: archive_verify accepted corrupted SHA-256 bytes"
+fi
+[[ $bad_sha_out == *"Checksum mismatch:"* ]] || fail "Storage: missing Checksum mismatch diagnostic: $bad_sha_out"
+cp -f "$sample_pq_bak" "$sample_pq"
+pass "Storage: batched archive_verify rejects corrupted SHA-256 bytes"
+
+# 10c. Missing file must fail closed
+rm -f -- "$sample_mf"
+if miss_out=$(run_archive_verify_fixture reject-partials 2>&1); then
+    fail "Storage: archive_verify accepted a missing archive file"
+fi
+[[ $miss_out == *"Archive object is missing:"* ]] || fail "Storage: missing file diagnostic mismatch: $miss_out"
+cp -f "$sample_mf_bak" "$sample_mf"
+pass "Storage: batched archive_verify rejects missing archive files"
+
+# 10d. Leaf symlink and directory symlink must fail closed
+outside_secret="$arch_root/outside-secret.txt"
+cp -f "$sample_pq_bak" "$outside_secret"
+rm -f -- "$sample_pq"
+ln -s "$outside_secret" "$sample_pq"
+if sym_out=$(run_archive_verify_fixture reject-partials 2>&1); then
+    fail "Storage: archive_verify accepted a symlinked archive object"
+fi
+[[ $sym_out == *"not a regular, non-symlink file"* ]] || fail "Storage: symlink rejection diagnostic mismatch: $sym_out"
+rm -f -- "$sample_pq"
+cp -f "$sample_pq_bak" "$sample_pq"
+
+ln -s "$arch_root" "$arch_dir/datasets/observations/escape-link"
+if dir_sym_out=$(run_archive_audit_fixture false 2>&1); then
+    fail "Storage: audit_archive_filesystem accepted a symlink inside archive"
+fi
+rm -f -- "$arch_dir/datasets/observations/escape-link"
+pass "Storage: archive_verify & audit_archive_filesystem reject symlinks"
+
+# 10e. .partial-* file rejected when quiesced or stale, tolerated only when recent & live
+partial_file="$arch_dir/datasets/observations/date=2026-10-01/profile=RAW_EVENTS/generation-aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa.parquet.partial-99"
+printf 'in-flight\n' >"$partial_file"
+run_archive_audit_fixture false >/dev/null 2>&1 || fail "Storage: audit_archive_filesystem rejected a recent live .partial-* file"
+if run_archive_verify_fixture reject-partials >/dev/null 2>&1; then
+    fail "Storage: quiesced archive_verify accepted a .partial-* file"
+fi
+touch -t 202001010000 "$partial_file"
+if stale_out=$(run_archive_audit_fixture false 2>&1); then
+    fail "Storage: audit_archive_filesystem accepted a stale .partial-* file"
+fi
+[[ $stale_out == *"Stale archive partial"* ]] || fail "Storage: stale partial diagnostic mismatch: $stale_out"
+rm -f -- "$partial_file"
+pass "Storage: audit_archive_filesystem & archive_verify enforce .partial-* quiesced/stale rules"
+
+# 10f. Orphan (unregistered) file must fail closed
+orphan_file="$arch_dir/datasets/observations/date=2026-10-01/profile=RAW_EVENTS/generation-bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb.parquet"
+printf 'orphan\n' >"$orphan_file"
+if orphan_out=$(run_archive_verify_fixture reject-partials 2>&1); then
+    fail "Storage: archive_verify accepted an orphaned unregistered archive object"
+fi
+[[ $orphan_out == *"Unregistered archive object:"* ]] || fail "Storage: orphan diagnostic mismatch: $orphan_out"
+rm -f -- "$orphan_file"
+pass "Storage: archive_verify & audit_archive_filesystem reject orphaned files"
+
+# 10g. Path-traversal catalog entry and embedded-newline filename must fail closed
+trav_verify="$arch_root/traversal-verify.txt"
+cp -f "$arch_catalog_verify" "$trav_verify"
+printf 'ADDITIONAL\037ffffffff-1111-4111-8111-ffffffffffff\037EXTRA\0371\037ACTIVE\037datasets/observations/../../../etc/passwd\037%s\037\037\037\n' \
+    "$(printf '%064d' 0 | tr 0 a)" >>"$trav_verify"
+if trav_out=$(run_archive_verify_fixture reject-partials "$trav_verify" "$arch_catalog_paths" 2>&1); then
+    fail "Storage: archive_verify accepted a path-traversal catalog path"
+fi
+[[ $trav_out == *"Catalog contains unsafe object path:"* ]] || fail "Storage: traversal diagnostic mismatch: $trav_out"
+
+trav_paths="$arch_root/traversal-paths.txt"
+cp -f "$arch_catalog_paths" "$trav_paths"
+printf 'datasets/observations/../../../etc/passwd\n' >>"$trav_paths"
+if run_archive_audit_fixture false "$trav_paths" >/dev/null 2>&1; then
+    fail "Storage: audit_archive_filesystem accepted a path-traversal catalog path"
+fi
+
+newline_file="$arch_dir/datasets/observations/bad"$'\n'"name.parquet"
+printf 'evil\n' >"$newline_file"
+if nl_out=$(run_archive_audit_fixture false 2>&1); then
+    fail "Storage: audit_archive_filesystem accepted a filename containing an embedded newline"
+fi
+rm -f -- "$newline_file"
+pass "Storage: archive_verify & audit_archive_filesystem reject path traversal and embedded-newline filenames"
+
+# 10h. Backup tar uses --hard-dereference across Linux & Windows while validator still rejects untrusted hardlinks
+grep -Fq 'tar --hard-dereference --exclude="./archive"' "$repo_root/dist/release/oscar-storage.sh" || \
+    fail "oscar-storage.sh missing --hard-dereference on oscar-state.tar.gz creation"
+grep -Fq "tar --hard-dereference --exclude='./.oscar-storage-root'" "$repo_root/dist/release/oscar-storage.sh" || \
+    fail "oscar-storage.sh missing --hard-dereference on archive.tar.gz creation"
+grep -Fq "tar --hard-dereference --exclude='./archive'" "$repo_root/dist/release/oscar-storage.ps1" || \
+    fail "oscar-storage.ps1 missing --hard-dereference on oscar-state.tar.gz creation"
+grep -Fq "tar --hard-dereference --exclude='./.oscar-storage-root'" "$repo_root/dist/release/oscar-storage.ps1" || \
+    fail "oscar-storage.ps1 missing --hard-dereference on archive.tar.gz creation"
+hl_dir="$work_dir/hl-backup"
+mkdir -p "$hl_dir/src"
+printf 'payload\n' >"$hl_dir/src/a.txt"
+ln "$hl_dir/src/a.txt" "$hl_dir/src/b.txt"
+tar -C "$hl_dir/src" -czf "$hl_dir/with-hardlink.tar.gz" .
+tar --hard-dereference -C "$hl_dir/src" -czf "$hl_dir/deref.tar.gz" .
+if sh "$repo_root/dist/release/validate-storage-archive.sh" oscar-state "$hl_dir/with-hardlink.tar.gz" >/dev/null 2>&1; then
+    fail "validate-storage-archive.sh must still reject untrusted tar archives containing hardlinks"
+fi
+sh "$repo_root/dist/release/validate-storage-archive.sh" oscar-state "$hl_dir/deref.tar.gz" >/dev/null 2>&1 || \
+    fail "validate-storage-archive.sh rejected a --hard-dereference archive"
+pass "Storage: backup tar --hard-dereference matches Linux/Windows parity while validator still rejects untrusted hardlinks"
+
+# ------------------------------------------------------------------------------
+# 11. Standalone Workstation Local Firefox Enterprise TLS Policy Sync
+# ------------------------------------------------------------------------------
+echo "--- [Desktop] Local Firefox TLS policy sync & symlink refusal ---"
+ff_root="$work_dir/firefox-policy"
+ff_deploy="$ff_root/deploy"
+ff_policies="$ff_root/etc-firefox-policies"
+ff_sentinel="$ff_root/host-sentinel.txt"
+mkdir -p "$ff_deploy/tls" "$ff_policies"
+printf 'UNTOUCHED-FIREFOX-SENTINEL\n' >"$ff_sentinel"
+cp -f "$tls_ca/self.crt" "$ff_deploy/tls/server.crt"
+cat >"$ff_deploy/.env" <<'EOF'
+OSCAR_HOSTNAME=workstation.local
+OSCAR_HTTPS_PORT=8443
+EOF
+
+run_firefox_policy_sync() {
+    local pol_dir=$1 host_arg=${2:-} port_arg=${3:-}
+    OSCAR_FIREFOX_POLICIES_DIR="$pol_dir" bash -euo pipefail -c '
+        script_dir=$1; setup_sh=$2; h=$3; p=$4
+        eval "$(sed -n "/^get_env_value()/,/^}/p" "$setup_sh")"
+        eval "$(sed -n "/^tls_url_host()/,/^}/p" "$setup_sh")"
+        eval "$(sed -n "/^sync_local_firefox_tls_policy()/,/^}/p" "$setup_sh")"
+        sync_local_firefox_tls_policy "$h" "$p"
+    ' _ "$ff_deploy" "$repo_root/dist/release/oscar-setup.sh" "$host_arg" "$port_arg"
+}
+
+# 11a. Initial sync installs oscar-local.crt (0644, byte parity) + valid policies.json (0644)
+run_firefox_policy_sync "$ff_policies"
+[[ -f "$ff_policies/certificates/oscar-local.crt" && ! -L "$ff_policies/certificates/oscar-local.crt" ]] || fail "Firefox sync did not install regular oscar-local.crt"
+[[ -f "$ff_policies/policies.json" && ! -L "$ff_policies/policies.json" ]] || fail "Firefox sync did not write regular policies.json"
+cmp -s "$ff_deploy/tls/server.crt" "$ff_policies/certificates/oscar-local.crt" || fail "Firefox oscar-local.crt does not match tls/server.crt byte-for-byte"
+[[ $(stat -c '%a' "$ff_policies/certificates/oscar-local.crt") == "644" ]] || fail "Firefox oscar-local.crt must be mode 0644"
+[[ $(stat -c '%a' "$ff_policies/policies.json") == "644" ]] || fail "Firefox policies.json must be mode 0644"
+
+python3 - "$ff_policies" <<'PY'
+import json, pathlib, sys
+pol_dir = pathlib.Path(sys.argv[1])
+doc = json.loads((pol_dir / "policies.json").read_text(encoding="utf-8"))
+p = doc["policies"]
+expected_cert = str(pol_dir / "certificates" / "oscar-local.crt")
+assert p["Certificates"]["Install"] == [expected_cert], f"Unexpected Certificates.Install: {p.get('Certificates')}"
+assert p["OverrideFirstRunPage"] == "", f"Unexpected OverrideFirstRunPage: {p.get('OverrideFirstRunPage')}"
+assert p["DontCheckDefaultBrowser"] is True, f"Unexpected DontCheckDefaultBrowser: {p.get('DontCheckDefaultBrowser')}"
+bms = p["ManagedBookmarks"]
+assert {"name": "OSCAR Console", "url": "https://workstation.local:8443/"} in bms, f"Missing Console bookmark: {bms}"
+assert {"name": "SensorHub Admin", "url": "https://workstation.local:8443/sensorhub/admin"} in bms, f"Missing Admin bookmark: {bms}"
+PY
+pass "Firefox sync_local_firefox_tls_policy wrote valid policies.json and byte-identical oscar-local.crt (0644)"
+
+# 11b. Idempotent re-sync (port 443 omits :443 suffix and avoids duplicate Certificates.Install entries)
+run_firefox_policy_sync "$ff_policies" "portal.local" "443"
+python3 - "$ff_policies" <<'PY'
+import json, pathlib, sys
+pol_dir = pathlib.Path(sys.argv[1])
+doc = json.loads((pol_dir / "policies.json").read_text(encoding="utf-8"))
+p = doc["policies"]
+expected_cert = str(pol_dir / "certificates" / "oscar-local.crt")
+assert p["Certificates"]["Install"] == [expected_cert], f"Duplicate Certificates.Install on re-sync: {p['Certificates']}"
+bms = p["ManagedBookmarks"]
+assert {"name": "OSCAR Console", "url": "https://portal.local/"} in bms, f"Port 443 Console URL wrong: {bms}"
+assert {"name": "SensorHub Admin", "url": "https://portal.local/sensorhub/admin"} in bms, f"Port 443 Admin URL wrong: {bms}"
+PY
+pass "Firefox sync_local_firefox_tls_policy is idempotent across hostname/port updates"
+
+# 11c. Symlink refusal: destination oscar-local.crt symlink, policies.json symlink, and source server.crt symlink
+rm -f "$ff_policies/certificates/oscar-local.crt"
+ln -s "$ff_sentinel" "$ff_policies/certificates/oscar-local.crt"
+if run_firefox_policy_sync "$ff_policies" "portal.local" "443" >/dev/null 2>&1; then
+    fail "Firefox sync accepted symlinked destination oscar-local.crt!"
+fi
+[[ $(cat "$ff_sentinel") == 'UNTOUCHED-FIREFOX-SENTINEL' ]] || fail "Firefox sync modified sentinel via oscar-local.crt symlink!"
+rm -f "$ff_policies/certificates/oscar-local.crt"
+
+rm -f "$ff_policies/policies.json"
+ln -s "$ff_sentinel" "$ff_policies/policies.json"
+if run_firefox_policy_sync "$ff_policies" "portal.local" "443" >/dev/null 2>&1; then
+    fail "Firefox sync accepted symlinked destination policies.json!"
+fi
+[[ $(cat "$ff_sentinel") == 'UNTOUCHED-FIREFOX-SENTINEL' ]] || fail "Firefox sync modified sentinel via policies.json symlink!"
+rm -f "$ff_policies/policies.json"
+
+rm -f "$ff_deploy/tls/server.crt"
+ln -s "$ff_sentinel" "$ff_deploy/tls/server.crt"
+if run_firefox_policy_sync "$ff_policies" "portal.local" "443" >/dev/null 2>&1; then
+    fail "Firefox sync accepted symlinked source tls/server.crt!"
+fi
+[[ $(cat "$ff_sentinel") == 'UNTOUCHED-FIREFOX-SENTINEL' ]] || fail "Firefox sync modified sentinel via server.crt symlink!"
+
+# 11d. Verify oscar-setup.sh hooks sync_local_firefox_tls_policy in init, refresh-tls, and upgrade
+python3 - "$repo_root/dist/release/oscar-setup.sh" <<'PY'
+import pathlib, sys
+txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+for block_name in ("    init)\n", "    refresh-tls)\n", "    upgrade)\n"):
+    assert block_name in txt, f"Missing command block {block_name}"
+    seg = txt.split(block_name, 1)[1].split("        ;;\n", 1)[0]
+    assert "sync_local_firefox_tls_policy" in seg, f"sync_local_firefox_tls_policy missing from {block_name.strip()}"
+PY
+pass "Firefox sync_local_firefox_tls_policy refuses symlinks and is wired into init, refresh-tls, and upgrade"
 
 echo "PASS: All OSCAR 4.0 security hardening regression checks succeeded."
