@@ -945,3 +945,59 @@ branches, untouched copies of ORNL `main` from 2026-11-16 with none of our commi
 `ornl-main`. osh-core's `master` (ORNL's 2025 line) is unchanged. `.gitmodules` and the nightly job now
 follow `main`. The sections above and the release tags keep the old name as history. Live is unaffected:
 nothing was rebuilt or restarted.
+
+## Update to 4.0.4 (ORNL merge, nightly job): live deployment (2026-12-03)
+The live build before this was `/opt/oscar/oscar-4.0.3-mjd948.2` (tag `v4.0.3-mjd948.2`); `main` already
+contained it in every repo. ORNL 4.0.4 (Beignet) upgrades 4.0.0–4.0.3 in place. It is 10-year / 50-lane scale
+hardening: streaming multi-year reports with keyset `CommandStatus` queries (PDF detail capped at 10,000 rows),
+a monthly sharded Cargo UFF bloom index, cap/truncation banners in the viewer, batched `archive verify` hashing
+and faster incremental USB backup, `--hard-dereference` on storage backups, a `desktop` autoinstall profile,
+UPS monitoring (`oscar-ups.sh` SIGTTIN fix, UPS status UI), HTTPS enforcement for viewer node connections,
+no WebAuthn probe on IP-literal hosts, and the viewer `/national-view` empty-cache fix.
+
+- **Pins:** parent `nightly/v4.0.4` (merge of `v4.0.4`; only the submodule pointers conflicted), osh-core
+  `da4f1881e` (unchanged: ORNL kept `e982a452b`), modules `f6cc7141` (merge of ORNL `68b9045f`, clean),
+  viewer `345e99f` (merge of ORNL `e08ccd4`, clean), osh-addons `b72d3b99`, video-guides `c0c99bec`.
+  Our diff from ORNL is identical before and after the merge in all merged repos (no silent loss).
+- **Release:** `oscar-4.0.4-mjd948.1.zip`, SHA-256 `4ebb8cd34d1799d9…`.
+- **Checks before the build:** viewer tsc, 398/398 component tests, build; phone contract check OK;
+  release metadata + 2 node tests; gradle modules/osh-core 710 passed (18 skipped); PostGIS 166 with the 7
+  root-only failures plus the 2 knock-ons (`backgroundOperation…`, `readSessionPool…`), which pass alone and
+  fail identically on a clean ORNL v4.0.4 checkout; PostGIS tiered 107/107.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.0.3-mjd948.2 (live's own zip) | acceptance passes (4 portal lanes with video, Patrol 1 moving) except the known IP-access WebAuthn 400 | |
+| stop, snapshot, `oscar.sh upgrade` | healthy on 4.0.4 | 6 s + 0 s (102 MB) + 80 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass, now including "no page errors" (routes 29/29) | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded | |
+| rollback: stop, restore, start 4.0.3-mjd948.2 | healthy, new occupancies, 0 ERROR | 5 s + 1 s + 53 s |
+
+The `POST /login/webauthn/options` → 400 seen on every earlier rehearsal is gone on 4.0.4 (ORNL now skips the
+passkey probe on IP-literal hosts). `oscar.sh upgrade` rebuilt the images despite the pre-build, leaving
+dangling images in dind; disk briefly reached 65 % until they and the build cache were pruned.
+
+**Live:** `/opt/oscar/oscar-4.0.4-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/
+`secrets/`/`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled,
+`OSCAR_GUI_UPDATE=disabled` kept). New version, so no re-tagging. Images pre-built beside live. `config.json`
+saved to `/opt/oscar/snapshots/config.json.pre-v4.0.4-mjd948.1`.
+Outage 08:24:39–08:27:39 UTC (180 s): `oscar.sh stop` 6 s, snapshot `/opt/oscar/snapshots/pre-v4.0.4-mjd948.1`
+4 s (388 MB), `oscar.sh upgrade` 170 s (Patrol 1's RS-350 is still off, which slows the start). The upgrade
+re-pointed the sandbox agent and usb-backup agent/status units itself.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before
+(4 portal lanes online with video; Patrol 1 offline before and after); `check-event-log-paging`,
+`check-gateway-routes` 29/29 and `archive verify` pass; 0 "mutable and immutable". Gamma/neutron readings
+arrive every second; no vehicle passed in the 8 minutes watched. The only ERROR lines are Patrol 1's RPM
+retrying its offline site simulator (plus its WebID subscription failing once for the same reason).
+
+**Rollback** (only together with the snapshot; anything recorded on 4.0.4 since 08:27 is lost):
+```bash
+cd /opt/oscar/oscar-4.0.4-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.0.4-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.0.3-mjd948.2 && bash oscar.sh start
+```
+Then point the usb-backup agent/status and sandbox agent units back at the 4.0.3-mjd948.2 dir and run
+`systemctl daemon-reload`.
