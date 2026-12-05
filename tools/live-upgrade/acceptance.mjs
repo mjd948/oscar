@@ -6,6 +6,12 @@ import { open, sleep, laneStates, BASE } from '../scratch-verification/harness.m
 const portal = (process.env.LANES ?? 'Marshall,AFM Gate,Selfridge,Memorial Ave').split(',');
 const mobile = (process.env.MOBILE ?? 'Patrol 1').split(',').filter(Boolean);
 const { browser, page, errors } = await open();
+// OSCAR 4.1 collapses the dashboard lane cards into an exception strip by default. Show the lane
+// status widget the way an operator's "Expand" click would; it is a browser-only setting
+// (localStorage), nothing is saved on the server.
+await page.addInitScript(() => {
+  try { localStorage.setItem('oscar.dashboardWidgets.v1', JSON.stringify({ laneStatus: true, eventTable: true, quickView: true })); } catch {}
+});
 const failures = [];
 const check = (ok, msg) => { console.log(ok ? 'PASS' : 'FAIL', msg); if (!ok) failures.push(msg); };
 
