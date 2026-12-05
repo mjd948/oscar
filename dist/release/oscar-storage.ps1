@@ -2290,7 +2290,8 @@ function Confirm-BackupArchiveMembers([string]$Root, [string]$Image, [int]$Schem
     $walValidation = if ($SchemaVersion -eq 1) { "    wal-archive /backup/wal-archive.tar.gz \`n" } else { '' }
     $validation = @'
 secret_archive=$(mktemp /tmp/oscar-secrets.XXXXXX.tar.gz)
-trap 'rm -f -- "$secret_archive"' EXIT HUP INT TERM
+trap 'rm -f -- "$secret_archive"' EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/backup-key.txt -in /backup/deployment-secrets.tar.gz.enc -out "$secret_archive"
 sh /validator/validate-storage-archive.sh \
     oscar-state /backup/oscar-state.tar.gz \
@@ -2726,7 +2727,7 @@ for entry in lib web rules models documentation trusted_certificates config logb
         echo "Reserved OSCAR image-owned state path is not the expected symlink: $entry" >&2; exit 1
     fi
 done
-tar --hard-dereference --exclude='./archive' --exclude='./backups' --exclude='./duckdb-tmp' --exclude='./lib' --exclude='./web' --exclude='./rules' --exclude='./models' --exclude='./documentation' --exclude='./trusted_certificates' --exclude='./config' --exclude='./logback.xml' --exclude='./.cache' -C /state -I 'gzip -1' -cf /output.tar.gz .
+tar --hard-dereference --exclude='./archive' --exclude='./backups' --exclude='./duckdb-tmp' --exclude='./lib' --exclude='./web' --exclude='./rules' --exclude='./models' --exclude='./documentation' --exclude='./trusted_certificates' --exclude='./config' --exclude='./logback.xml' --exclude='./.cache' --exclude='./.javacpp' -C /state -I 'gzip -1' -cf /output.tar.gz .
 '@
         Invoke-DockerShellInput $stateArchive @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--entrypoint', 'sh', '--volume', 'oscar_oscar_state:/state:ro', '--volume', "$(Join-Path $work 'oscar-state.tar.gz'):/output.tar.gz", $image, '-seu')
         Invoke-DockerShellInput "tar --hard-dereference --exclude='./.oscar-storage-root' -C /archive -I 'gzip -1' -cf /output.tar.gz ." @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--entrypoint', 'sh', '--volume', "${ArchiveDirectory}:/archive:ro", '--volume', "$(Join-Path $work 'archive.tar.gz'):/output.tar.gz", $image, '-seu')

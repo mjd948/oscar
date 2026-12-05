@@ -84,6 +84,7 @@ const expected = [
     'compose.sandbox.yaml', 'oscar-sandbox.sh', 'oscar-sandbox.ps1',
     'oscar-update.sh', 'oscar-update.ps1',
     'oscar-ups.sh', 'oscar-ups.ps1',
+    'oscar-host-health.sh', 'oscar-host-health.ps1',
     'compose.rpm-proxy.yaml', 'oscar-rpm-proxy.sh', 'oscar-rpm-proxy.ps1',
     'docker/rpm-proxy/Dockerfile', 'docker/rpm-proxy/oscar_rpm_proxy/main.py',
     'oscar-storage.sh', 'oscar-storage.ps1', 'oscar-usb-backup.sh', 'oscar-usb-backup.ps1', 'oscar-usb-backup-engine.sh',
@@ -105,7 +106,7 @@ const expected = [
     'documentation/CUSTOM_WIDGET_DASHBOARDS_GUIDE.md',
     'documentation/VEHICLE_OCR_GUIDE.md',
     'documentation/IDENTITY_AND_FEDERATION_GUIDE.md',
-    'documentation/STATUS_OF_HEALTH.md', 'documentation/TRANSLATION_SYSTEM.md',
+    'documentation/STATUS_OF_HEALTH.md', 'documentation/PREDICTIVE_SUBSYSTEM_HEALTH_SPEC.md', 'documentation/TRANSLATION_SYSTEM.md',
     'documentation/STORAGE_ARCHITECTURE.md', 'documentation/DATA_LIFECYCLE.md',
     'documentation/ARCHIVE_FORMAT.md', 'documentation/BACKUP_RESTORE.md',
     'documentation/STORAGE_OPERATIONS.md', 'documentation/DIAGNOSTICS_AND_FLIGHT_RECORDER.md',
@@ -117,10 +118,14 @@ const expected = [
     'documentation/RADIATION_DETECTOR_DRIVER_GUIDE.md',
     'documentation/TRAINING_SANDBOX_GUIDE.md',
     'documentation/LANE_WEBRELAY_GUIDE.md',
+    'documentation/NMT_INTEGRATION_GUIDE.md',
+    'tools/nmt-handoff-sdk/README.md',
+    'tools/nmt-handoff-sdk/schemas/dtc-catalog-i18n.v1.json',
     'documentation/UPS_MONITORING_GUIDE.md',
     'documentation/RPM_EDGE_PROXY_GUIDE.md',
     'documentation/daily-file-journal-v1.md',
     'documentation/retained-media-v1.md',
+    'documentation/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md',
 ];
 for (const relative of expected) {
     if (!fs.existsSync(path.join(root, relative))) fail(`missing required file: ${relative}`);

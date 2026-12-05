@@ -39,6 +39,7 @@ if /I "%~1"=="training-sandbox" goto training_sandbox
 if /I "%~1"=="update" goto system_update
 if /I "%~1"=="self-update" goto system_update
 if /I "%~1"=="ups" goto ups_monitor
+if /I "%~1"=="host-health" goto host_health
 if /I "%~1"=="create-autoinstall-usb" goto autoinstall_usb
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%OSCAR_SETUP%" %*
 exit /b %errorlevel%
@@ -55,8 +56,14 @@ for /f "tokens=1* delims= " %%A in ("%OSCAR_SUBARGS%") do (
 exit /b %errorlevel%
 
 :remote_access
-shift
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-remote-access.ps1" %1 %2 %3 %4 %5 %6 %7 %8 %9
+if "%~2"=="" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-remote-access.ps1"
+    exit /b %errorlevel%
+)
+set "OSCAR_SUBARGS=%*"
+for /f "tokens=1* delims= " %%A in ("%OSCAR_SUBARGS%") do (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-remote-access.ps1" %%B
+)
 exit /b %errorlevel%
 
 :rpm_proxy
@@ -71,18 +78,36 @@ for /f "tokens=1* delims= " %%A in ("%OSCAR_SUBARGS%") do (
 exit /b %errorlevel%
 
 :usb_backup
-shift
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-usb-backup.ps1" %1 %2 %3 %4 %5 %6 %7 %8 %9
+if "%~2"=="" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-usb-backup.ps1"
+    exit /b %errorlevel%
+)
+set "OSCAR_SUBARGS=%*"
+for /f "tokens=1* delims= " %%A in ("%OSCAR_SUBARGS%") do (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-usb-backup.ps1" %%B
+)
 exit /b %errorlevel%
 
 :training_sandbox
-shift
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-sandbox.ps1" %1 %2 %3 %4 %5 %6 %7 %8 %9
+if "%~2"=="" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-sandbox.ps1"
+    exit /b %errorlevel%
+)
+set "OSCAR_SUBARGS=%*"
+for /f "tokens=1* delims= " %%A in ("%OSCAR_SUBARGS%") do (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-sandbox.ps1" %%B
+)
 exit /b %errorlevel%
 
 :system_update
-shift
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-update.ps1" %1 %2 %3 %4 %5 %6 %7 %8 %9
+if "%~2"=="" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-update.ps1"
+    exit /b %errorlevel%
+)
+set "OSCAR_SUBARGS=%*"
+for /f "tokens=1* delims= " %%A in ("%OSCAR_SUBARGS%") do (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-update.ps1" %%B
+)
 exit /b %errorlevel%
 
 :ups_monitor
@@ -93,6 +118,17 @@ if "%~2"=="" (
 set "OSCAR_SUBARGS=%*"
 for /f "tokens=1* delims= " %%A in ("%OSCAR_SUBARGS%") do (
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-ups.ps1" %%B
+)
+exit /b %errorlevel%
+
+:host_health
+if "%~2"=="" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-host-health.ps1"
+    exit /b %errorlevel%
+)
+set "OSCAR_SUBARGS=%*"
+for /f "tokens=1* delims= " %%A in ("%OSCAR_SUBARGS%") do (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0oscar-host-health.ps1" %%B
 )
 exit /b %errorlevel%
 
@@ -148,6 +184,9 @@ echo   rpm-proxy stop
 echo   ups configure -Driver auto -MinBatteryPct 20 -MinRuntimeSeconds 300
 echo   ups status
 echo   ups shutdown -DryRun
+echo   host-health snapshot
+echo   host-health status
+echo   host-health install
 echo   archive status
 echo   archive verify
 echo   archive hold list

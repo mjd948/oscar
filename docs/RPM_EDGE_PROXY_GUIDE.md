@@ -1,6 +1,6 @@
-# OSCAR 4.0.4 Side-by-Side CAS Rapiscan RPM Real-Time Edge Proxy Guide (`oscar-rpm-proxy`)
+# OSCAR 4.1.2 Side-by-Side CAS Rapiscan RPM Real-Time Edge Proxy Guide (`oscar-rpm-proxy`)
 
-This guide documents the optional **OSCAR Rapiscan RPM Real-Time Edge Proxy (`oscar-rpm-proxy`)** bundled in **OSCAR 4.0.4** for ports of entry and facilities where OSCAR is installed **side by side with an existing Central Alarm Station (CAS)** across **1 to 50+ Rapiscan Radiation Portal Monitors (RPMs)**.
+This guide documents the optional **OSCAR Rapiscan RPM Real-Time Edge Proxy (`oscar-rpm-proxy`)** bundled in **OSCAR 4.1.2** for ports of entry and facilities where OSCAR is installed **side by side with an existing Central Alarm Station (CAS)** across **1 to 50+ Rapiscan Radiation Portal Monitors (RPMs)**.
 
 ---
 
@@ -8,7 +8,7 @@ This guide documents the optional **OSCAR Rapiscan RPM Real-Time Edge Proxy (`os
 
 Rapiscan RPM controllers expose a single-client TCP data-stream listener (typically TCP port `1600`) that emits continuous `1 Hz` radiation count frames (`GA`, `GB`, `NB`, `NS`, `GX`), occupancy triggers, tamper alarms (`TT` / `TC`), and setup/daily reports (`SG1..SG3`, `SN1..SN2`). On standard controller firmware, **only one downstream TCP client can hold that socket at a time** — if OSCAR and an existing Central Alarm Station both connect directly to `:1600`, one system receives `Connection Refused` or causes connection flapping.
 
-`oscar-rpm-proxy` solves this cleanly as an opt-in, isolated edge container (`compose.rpm-proxy.yaml`) in the OSCAR 4.0.4 release stack:
+`oscar-rpm-proxy` solves this cleanly as an opt-in, isolated edge container (`compose.rpm-proxy.yaml`) in the OSCAR 4.1.2 release stack:
 
 ```mermaid
 flowchart LR
@@ -19,7 +19,7 @@ flowchart LR
 
     subgraph OscarHost["Ubuntu Server 24.04 LTS Host"]
         Proxy["oscar-rpm-proxy (Isolated Compose Project)\n• 1 upstream TCP socket per RPM\n• Line-framed (\\n) zero-interleave fan-out\n• SG1..SG3 / SN1..SN2 + active TT cache replay\n• <= 4.0 s upstream-gated disconnect propagation"]
-        OSCAR["OSCAR 4.0.4 Service\n(Loopback 127.0.0.1:11601..11650)"]
+        OSCAR["OSCAR 4.1.2 Service\n(Loopback 127.0.0.1:11601..11650)"]
     end
 
     CAS["Existing Central Alarm Station (CAS)\n(Port-Mapped :11601..11650 OR Virtual-IP :1600)"]
@@ -177,8 +177,8 @@ sudo ./oscar.sh rpm-proxy disable --remove-vips
 
 ### Local HTTP Observability Endpoints (`127.0.0.1:9090` by Default)
 
-- `GET http://127.0.0.1:9090/healthz` — Returns `200 OK` when the asyncio event-loop watchdog is healthy (`503` if stalled).
-- `GET http://127.0.0.1:9090/readyz` — Returns `200 OK` when all upstream-gated lanes have live RPM telemetry and open downstream listeners (`503` when any lane is offline, listing `offline_lanes`).
+- `GET http://127.0.0.1:9090/healthz` — Process liveness probe returning `200 OK` (`ok`) while the HTTP server is responsive (intentionally decoupled from upstream RPM connectivity so offline lanes do not cause Docker container restart churn). If the asyncio event loop stalls past `OSCAR_RPM_PROXY_WATCHDOG_SECONDS` (default `30`), `EventLoopWatchdog` exits the process with code `70` so Docker restarts the container automatically.
+- `GET http://127.0.0.1:9090/readyz` — Lane readiness probe returning `200 OK` (`ready`) when all required lanes are running and upstream-gated lanes have live RPM telemetry, or `503 Service Unavailable` (`degraded`) when any required lane is offline (query `/status` for per-lane details).
 - `GET http://127.0.0.1:9090/status` — Detailed per-lane JSON (`upstream_connected`, `listener_open`, `active_clients`, `lines_from_upstream`, `cached_setup_keys`, `idle_timeouts`, `reconnects`, `last_error`).
 - `GET http://127.0.0.1:9090/metrics` — Prometheus exposition metrics (`oscar_rpm_proxy_upstream_connected`, `oscar_rpm_proxy_listener_open`, `oscar_rpm_proxy_active_clients`, `oscar_rpm_proxy_lines_from_upstream_total`, `oscar_rpm_proxy_idle_timeouts_total`).
 - **Support Bundle Integration:** Running `sudo ./oscar.sh support-bundle` (or downloading a Support Bundle from the **Help (`?`)** dialog — **circled question-mark icon** in the top bar) automatically captures `rpm-proxy/config.json`, `status.json`, `metrics.prom`, and recent `rpm-proxy.log` entries.

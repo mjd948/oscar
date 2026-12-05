@@ -26,6 +26,23 @@ function Fail([string]$Message) {
     exit 1
 }
 
+function Get-RequiredOptionValue([string[]]$Tokens, [int]$Index) {
+    $flag = $Tokens[$Index]
+    if ($null -eq $Tokens -or ($Index + 1) -ge $Tokens.Count -or [string]::IsNullOrWhiteSpace($Tokens[$Index + 1])) {
+        Fail "Missing value for $flag"
+    }
+    return $Tokens[$Index + 1]
+}
+
+function Get-RequiredIntOptionValue([string[]]$Tokens, [int]$Index) {
+    $raw = Get-RequiredOptionValue $Tokens $Index
+    $parsed = 0
+    if (-not [int]::TryParse($raw, [ref]$parsed)) {
+        Fail "Invalid integer value for $($Tokens[$Index]): $raw"
+    }
+    return $parsed
+}
+
 function Write-Heading([string]$Text) {
     Write-Host "`n==> $Text" -ForegroundColor Cyan
 }
@@ -81,10 +98,12 @@ function Initialize-BinaryPipeHelper {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
+using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 public static class OscarUsbBinaryPipe {
     public sealed class ProcessResult {
@@ -92,6 +111,117 @@ public static class OscarUsbBinaryPipe {
         public string StdOut { get; set; }
         public string StdErr { get; set; }
     }
+
+    private const uint HANDLE_FLAG_INHERIT = 0x00000001;
+    private const uint STARTF_USESTDHANDLES = 0x00000100;
+    private const uint CREATE_NO_WINDOW = 0x08000000;
+    private const uint INFINITE = 0xFFFFFFFF;
+    private const uint DUPLICATE_SAME_ACCESS = 0x00000002;
+    private const uint STILL_ACTIVE = 259;
+    private const int STD_INPUT_HANDLE = -10;
+    private const int STD_OUTPUT_HANDLE = -11;
+    private const int STD_ERROR_HANDLE = -12;
+
+    private static readonly object SpawnLock = new object();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool bInheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public uint dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreatePipe(
+        out SafeFileHandle hReadPipe,
+        out SafeFileHandle hWritePipe,
+        ref SECURITY_ATTRIBUTES lpPipeAttributes,
+        uint nSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetHandleInformation(
+        SafeFileHandle hObject,
+        uint dwMask,
+        uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DuplicateHandle(
+        IntPtr hSourceProcessHandle,
+        IntPtr hSourceHandle,
+        IntPtr hTargetProcessHandle,
+        out SafeFileHandle lpTargetHandle,
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwOptions);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
 
     public static string QuoteArg(string value) {
         if (string.IsNullOrEmpty(value)) return "\"\"";
@@ -129,6 +259,91 @@ public static class OscarUsbBinaryPipe {
         return string.Join(" ", parts);
     }
 
+    // Use raw Win32 CreatePipe + CreateProcessW instead of .NET Framework 4.8 Process.Start
+    // with RedirectStandardInput=true: on UTF-8 consoles (chcp 65001), Process.Start wraps
+    // StandardInput in a StreamWriter with AutoFlush=true and Encoding.GetEncoding(65001),
+    // which immediately writes a 3-byte UTF-8 BOM (EF BB BF) into the stdin pipe and corrupts
+    // binary tar/gzip streams and secret lines.
+    private static void CreateRawPipe(out SafeFileHandle readEnd, out SafeFileHandle writeEnd, bool inheritRead, bool inheritWrite) {
+        var sa = new SECURITY_ATTRIBUTES {
+            nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+            lpSecurityDescriptor = IntPtr.Zero,
+            bInheritHandle = true
+        };
+        if (!CreatePipe(out readEnd, out writeEnd, ref sa, 65536)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe failed.");
+        }
+        if (!inheritRead && !SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0)) {
+            int err = Marshal.GetLastWin32Error();
+            readEnd.Dispose();
+            writeEnd.Dispose();
+            throw new Win32Exception(err, "SetHandleInformation(readEnd) failed.");
+        }
+        if (!inheritWrite && !SetHandleInformation(writeEnd, HANDLE_FLAG_INHERIT, 0)) {
+            int err = Marshal.GetLastWin32Error();
+            readEnd.Dispose();
+            writeEnd.Dispose();
+            throw new Win32Exception(err, "SetHandleInformation(writeEnd) failed.");
+        }
+    }
+
+    private static IntPtr ResolveInheritedStdHandle(int stdHandleId, SafeFileHandle overrideHandle, List<SafeFileHandle> tempDups) {
+        if (overrideHandle != null) {
+            return overrideHandle.DangerousGetHandle();
+        }
+        IntPtr raw = GetStdHandle(stdHandleId);
+        if (raw == IntPtr.Zero || raw == new IntPtr(-1)) {
+            return IntPtr.Zero;
+        }
+        SafeFileHandle dup;
+        IntPtr me = GetCurrentProcess();
+        if (DuplicateHandle(me, raw, me, out dup, 0, true, DUPLICATE_SAME_ACCESS)) {
+            tempDups.Add(dup);
+            return dup.DangerousGetHandle();
+        }
+        return raw;
+    }
+
+    private static IntPtr SpawnRawProcess(string fileName, string[] args, SafeFileHandle stdIn, SafeFileHandle stdOut, SafeFileHandle stdErr) {
+        var cmdLine = new StringBuilder(QuoteArg(fileName));
+        string joined = JoinArgs(args);
+        if (!string.IsNullOrEmpty(joined)) {
+            cmdLine.Append(' ').Append(joined);
+        }
+        var tempDups = new List<SafeFileHandle>(3);
+        try {
+            var si = new STARTUPINFO {
+                cb = Marshal.SizeOf(typeof(STARTUPINFO)),
+                dwFlags = STARTF_USESTDHANDLES,
+                hStdInput = ResolveInheritedStdHandle(STD_INPUT_HANDLE, stdIn, tempDups),
+                hStdOutput = ResolveInheritedStdHandle(STD_OUTPUT_HANDLE, stdOut, tempDups),
+                hStdError = ResolveInheritedStdHandle(STD_ERROR_HANDLE, stdErr, tempDups)
+            };
+            PROCESS_INFORMATION pi;
+            if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, true, CREATE_NO_WINDOW, IntPtr.Zero, null, ref si, out pi)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW failed for " + fileName);
+            }
+            if (pi.hThread != IntPtr.Zero) {
+                CloseHandle(pi.hThread);
+            }
+            return pi.hProcess;
+        } finally {
+            foreach (var d in tempDups) {
+                try { d.Dispose(); } catch {}
+            }
+        }
+    }
+
+    private static int WaitAndCloseProcess(IntPtr hProcess) {
+        try {
+            WaitForSingleObject(hProcess, INFINITE);
+            uint code;
+            return GetExitCodeProcess(hProcess, out code) ? unchecked((int)code) : 1;
+        } finally {
+            CloseHandle(hProcess);
+        }
+    }
+
     private static Thread StartStreamCopy(Stream src, Stream dst, bool closeDst, List<Exception> errors) {
         var t = new Thread(() => {
             try {
@@ -149,82 +364,107 @@ public static class OscarUsbBinaryPipe {
         return t;
     }
 
+    private static ProcessResult RunStreamToProcess(Stream inputStream, string fileName, string[] args, bool captureStdout, bool suppressStderr) {
+        SafeFileHandle inRead = null, inWrite = null;
+        SafeFileHandle outRead = null, outWrite = null;
+        SafeFileHandle errRead = null, errWrite = null;
+        IntPtr hProc = IntPtr.Zero;
+        try {
+            lock (SpawnLock) {
+                CreateRawPipe(out inRead, out inWrite, true, false);
+                if (captureStdout) CreateRawPipe(out outRead, out outWrite, false, true);
+                if (suppressStderr) CreateRawPipe(out errRead, out errWrite, false, true);
+                try {
+                    hProc = SpawnRawProcess(fileName, args, inRead, outWrite, errWrite);
+                } finally {
+                    if (inRead != null) { inRead.Dispose(); inRead = null; }
+                    if (outWrite != null) { outWrite.Dispose(); outWrite = null; }
+                    if (errWrite != null) { errWrite.Dispose(); errWrite = null; }
+                }
+            }
+            var errors = new List<Exception>();
+            using (var inFs = new FileStream(inWrite, FileAccess.Write, 65536, false))
+            using (var outFs = outRead != null ? new FileStream(outRead, FileAccess.Read, 65536, false) : null)
+            using (var errFs = errRead != null ? new FileStream(errRead, FileAccess.Read, 65536, false) : null)
+            using (var stdoutMs = captureStdout ? new MemoryStream() : null)
+            using (var stderrMs = suppressStderr ? new MemoryStream() : null) {
+                inWrite = null; outRead = null; errRead = null;
+                Thread tOut = outFs != null ? StartStreamCopy(outFs, stdoutMs, false, errors) : null;
+                Thread tErr = errFs != null ? StartStreamCopy(errFs, stderrMs, false, errors) : null;
+                Thread tIn = StartStreamCopy(inputStream, inFs, true, errors);
+                tIn.Join();
+                if (tOut != null) tOut.Join();
+                if (tErr != null) tErr.Join();
+                int exitCode = WaitAndCloseProcess(hProc);
+                hProc = IntPtr.Zero;
+                return new ProcessResult {
+                    ExitCode = exitCode,
+                    StdOut = stdoutMs != null ? Encoding.UTF8.GetString(stdoutMs.ToArray()) : "",
+                    StdErr = stderrMs != null ? Encoding.UTF8.GetString(stderrMs.ToArray()) : ""
+                };
+            }
+        } finally {
+            if (inRead != null) inRead.Dispose();
+            if (inWrite != null) inWrite.Dispose();
+            if (outRead != null) outRead.Dispose();
+            if (outWrite != null) outWrite.Dispose();
+            if (errRead != null) errRead.Dispose();
+            if (errWrite != null) errWrite.Dispose();
+            if (hProc != IntPtr.Zero) {
+                uint ec;
+                if (GetExitCodeProcess(hProc, out ec) && ec == STILL_ACTIVE) {
+                    try { TerminateProcess(hProc, 1); } catch {}
+                }
+                CloseHandle(hProc);
+            }
+        }
+    }
+
     public static ProcessResult RunFileToProcess(string inputFile, string fileName, string[] args, bool captureStdout, bool suppressStderr) {
-        var psi = new ProcessStartInfo {
-            FileName = fileName,
-            Arguments = JoinArgs(args),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = captureStdout,
-            RedirectStandardError = suppressStderr
-        };
-        var errors = new List<Exception>();
-        using (var proc = Process.Start(psi))
-        using (var fs = File.OpenRead(inputFile))
-        using (var stdoutMs = captureStdout ? new MemoryStream() : null)
-        using (var stderrMs = suppressStderr ? new MemoryStream() : null) {
-            Thread tOut = captureStdout ? StartStreamCopy(proc.StandardOutput.BaseStream, stdoutMs, false, errors) : null;
-            Thread tErr = suppressStderr ? StartStreamCopy(proc.StandardError.BaseStream, stderrMs, false, errors) : null;
-            Thread tIn = StartStreamCopy(fs, proc.StandardInput.BaseStream, true, errors);
-            tIn.Join();
-            if (tOut != null) tOut.Join();
-            if (tErr != null) tErr.Join();
-            proc.WaitForExit();
-            return new ProcessResult {
-                ExitCode = proc.ExitCode,
-                StdOut = stdoutMs != null ? Encoding.UTF8.GetString(stdoutMs.ToArray()) : "",
-                StdErr = stderrMs != null ? Encoding.UTF8.GetString(stderrMs.ToArray()) : ""
-            };
+        using (var fs = File.OpenRead(inputFile)) {
+            return RunStreamToProcess(fs, fileName, args, captureStdout, suppressStderr);
         }
     }
 
     public static ProcessResult RunBytesToProcess(byte[] inputBytes, string fileName, string[] args, bool captureStdout, bool suppressStderr) {
-        var psi = new ProcessStartInfo {
-            FileName = fileName,
-            Arguments = JoinArgs(args),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = captureStdout,
-            RedirectStandardError = suppressStderr
-        };
-        var errors = new List<Exception>();
-        using (var proc = Process.Start(psi))
-        using (var msIn = new MemoryStream(inputBytes ?? new byte[0]))
-        using (var stdoutMs = captureStdout ? new MemoryStream() : null)
-        using (var stderrMs = suppressStderr ? new MemoryStream() : null) {
-            Thread tOut = captureStdout ? StartStreamCopy(proc.StandardOutput.BaseStream, stdoutMs, false, errors) : null;
-            Thread tErr = suppressStderr ? StartStreamCopy(proc.StandardError.BaseStream, stderrMs, false, errors) : null;
-            Thread tIn = StartStreamCopy(msIn, proc.StandardInput.BaseStream, true, errors);
-            tIn.Join();
-            if (tOut != null) tOut.Join();
-            if (tErr != null) tErr.Join();
-            proc.WaitForExit();
-            return new ProcessResult {
-                ExitCode = proc.ExitCode,
-                StdOut = stdoutMs != null ? Encoding.UTF8.GetString(stdoutMs.ToArray()) : "",
-                StdErr = stderrMs != null ? Encoding.UTF8.GetString(stderrMs.ToArray()) : ""
-            };
+        using (var msIn = new MemoryStream(inputBytes ?? new byte[0])) {
+            return RunStreamToProcess(msIn, fileName, args, captureStdout, suppressStderr);
         }
     }
 
     public static int RunProcessToFile(string fileName, string[] args, string outputFile) {
-        var psi = new ProcessStartInfo {
-            FileName = fileName,
-            Arguments = JoinArgs(args),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true
-        };
-        var errors = new List<Exception>();
-        using (var proc = Process.Start(psi))
-        using (var fs = File.Create(outputFile)) {
-            Thread tOut = StartStreamCopy(proc.StandardOutput.BaseStream, fs, false, errors);
-            tOut.Join();
-            proc.WaitForExit();
-            if (errors.Count > 0) throw errors[0];
-            return proc.ExitCode;
+        SafeFileHandle outRead = null, outWrite = null;
+        IntPtr hProc = IntPtr.Zero;
+        try {
+            lock (SpawnLock) {
+                CreateRawPipe(out outRead, out outWrite, false, true);
+                try {
+                    hProc = SpawnRawProcess(fileName, args, null, outWrite, null);
+                } finally {
+                    if (outWrite != null) { outWrite.Dispose(); outWrite = null; }
+                }
+            }
+            var errors = new List<Exception>();
+            using (var outFs = new FileStream(outRead, FileAccess.Read, 65536, false))
+            using (var fs = File.Create(outputFile)) {
+                outRead = null;
+                Thread tOut = StartStreamCopy(outFs, fs, false, errors);
+                tOut.Join();
+                int exitCode = WaitAndCloseProcess(hProc);
+                hProc = IntPtr.Zero;
+                if (errors.Count > 0) throw errors[0];
+                return exitCode;
+            }
+        } finally {
+            if (outRead != null) outRead.Dispose();
+            if (outWrite != null) outWrite.Dispose();
+            if (hProc != IntPtr.Zero) {
+                uint ec;
+                if (GetExitCodeProcess(hProc, out ec) && ec == STILL_ACTIVE) {
+                    try { TerminateProcess(hProc, 1); } catch {}
+                }
+                CloseHandle(hProc);
+            }
         }
     }
 
@@ -233,36 +473,49 @@ public static class OscarUsbBinaryPipe {
             throw new ArgumentException("Pipeline requires at least two stages.");
         }
         int n = fileNames.Length;
-        var procs = new Process[n];
-        var pumps = new List<Thread>();
-        var errors = new List<Exception>();
+        var procHandles = new IntPtr[n];
+        SafeFileHandle prevRead = null;
         try {
-            for (int i = 0; i < n; i++) {
-                var psi = new ProcessStartInfo {
-                    FileName = fileNames[i],
-                    Arguments = JoinArgs(argVectors[i]),
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardInput = (i > 0),
-                    RedirectStandardOutput = (i < n - 1)
-                };
-                procs[i] = Process.Start(psi);
+            lock (SpawnLock) {
+                for (int i = 0; i < n; i++) {
+                    SafeFileHandle nextRead = null;
+                    SafeFileHandle nextWrite = null;
+                    if (i < n - 1) {
+                        CreateRawPipe(out nextRead, out nextWrite, false, true);
+                    }
+                    if (prevRead != null && !SetHandleInformation(prevRead, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+                        int err = Marshal.GetLastWin32Error();
+                        if (nextRead != null) nextRead.Dispose();
+                        if (nextWrite != null) nextWrite.Dispose();
+                        throw new Win32Exception(err, "SetHandleInformation(prevRead) failed.");
+                    }
+                    try {
+                        procHandles[i] = SpawnRawProcess(fileNames[i], argVectors[i], prevRead, nextWrite, null);
+                    } catch {
+                        if (nextRead != null) nextRead.Dispose();
+                        throw;
+                    } finally {
+                        if (prevRead != null) { prevRead.Dispose(); prevRead = null; }
+                        if (nextWrite != null) { nextWrite.Dispose(); nextWrite = null; }
+                    }
+                    prevRead = nextRead;
+                }
             }
-            for (int i = 0; i < n - 1; i++) {
-                pumps.Add(StartStreamCopy(procs[i].StandardOutput.BaseStream, procs[i + 1].StandardInput.BaseStream, true, errors));
-            }
-            foreach (var t in pumps) t.Join();
             var codes = new int[n];
             for (int i = 0; i < n; i++) {
-                procs[i].WaitForExit();
-                codes[i] = procs[i].ExitCode;
+                codes[i] = WaitAndCloseProcess(procHandles[i]);
+                procHandles[i] = IntPtr.Zero;
             }
             return codes;
         } finally {
+            if (prevRead != null) prevRead.Dispose();
             for (int i = 0; i < n; i++) {
-                if (procs[i] != null) {
-                    try { if (!procs[i].HasExited) procs[i].Kill(); } catch {}
-                    procs[i].Dispose();
+                if (procHandles[i] != IntPtr.Zero) {
+                    uint ec;
+                    if (GetExitCodeProcess(procHandles[i], out ec) && ec == STILL_ACTIVE) {
+                        try { TerminateProcess(procHandles[i], 1); } catch {}
+                    }
+                    CloseHandle(procHandles[i]);
                 }
             }
         }
@@ -460,7 +713,7 @@ function Invoke-AuthorizeKeyExport([string[]]$Tokens) {
     $i = 0
     while ($i -lt $Tokens.Count) {
         switch -Regex ($Tokens[$i]) {
-            '^(-TtlSeconds|--ttl-seconds)$' { $ttlSec = [int]$Tokens[$i + 1]; $i += 2; continue }
+            '^(-TtlSeconds|--ttl-seconds)$' { $ttlSec = Get-RequiredIntOptionValue $Tokens $i; $i += 2; continue }
             '^(-Revoke|--revoke)$'          { $revoke = $true; $i += 1; continue }
             default { Fail "Unknown authorize-key-export option: $($Tokens[$i])" }
         }
@@ -510,35 +763,182 @@ function Ensure-BackupKey([string]$CustomPath = '') {
     return [System.IO.Path]::GetFullPath($keyPath)
 }
 
-function Acquire-StorageLock {
-    $depId = Get-EnvFileValue (Join-Path $ScriptRoot '.env') 'OSCAR_DEPLOYMENT_ID' 'uninitialized'
-    $lockDir = Join-Path $env:ProgramData 'OSCAR\StorageLocks'
-    if (-not (Test-Path -LiteralPath $lockDir)) {
-        New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
+function Test-RunningAsAdministrator {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $false }
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
     }
-    $lockPath = Join-Path $lockDir "oscar-storage-$depId.lock"
-    $deadline = (Get-Date).AddSeconds(120)
-    while ($true) {
+}
+
+function Test-ValidLockDeploymentId([string]$Value) {
+    return ($Value -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or $Value -ceq 'uninitialized')
+}
+
+function Protect-AdministratorLockPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$IsDirectory
+    )
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $administrators = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $systemSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    $full = [Security.AccessControl.FileSystemRights]::FullControl
+    if ($IsDirectory) {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        if (Test-RunningAsAdministrator) { $acl.SetOwner($administrators) }
+        $acl.SetAccessRuleProtection($true, $false)
+        $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        $prop = [Security.AccessControl.PropagationFlags]::None
+        foreach ($principal in @($identity.User, $systemSid, $administrators)) {
+            [void]$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($principal, $full, $inherit, $prop, $allow)))
+        }
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    } else {
+        $acl = New-Object Security.AccessControl.FileSecurity
+        if (Test-RunningAsAdministrator) { $acl.SetOwner($administrators) }
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($principal in @($identity.User, $systemSid, $administrators)) {
+            [void]$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($principal, $full, $allow)))
+        }
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+}
+
+function Assert-AdministratorLockFile([string]$Path, [string]$Description) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { Fail "$Description is missing: $Path" }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        Fail "$Description is not a regular, non-reparse-point file: $Path"
+    }
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    $acl = Get-Acl -LiteralPath $Path
+    $ownerSid = ([Security.Principal.NTAccount]$acl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value
+    $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $adminSids = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($baseSid in @($currentSid, 'S-1-5-18', 'S-1-5-32-544')) {
+        if ($baseSid -and -not $adminSids.Contains($baseSid)) { [void]$adminSids.Add($baseSid) }
+    }
+    if ($currentSid -eq 'S-1-5-18') {
         try {
-            return [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-        } catch {
-            if ((Get-Date) -ge $deadline) {
-                Fail "Another OSCAR storage or backup operation is holding lock $lockPath."
+            foreach ($adm in @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue)) {
+                if ($adm -and $adm.SID -and $adm.SID.Value -and -not $adminSids.Contains($adm.SID.Value)) {
+                    [void]$adminSids.Add($adm.SID.Value)
+                }
             }
-            Start-Sleep -Seconds 2
+        } catch {}
+    }
+    $allowedSids = $adminSids.ToArray()
+    if (-not $acl.AreAccessRulesProtected -or $ownerSid -notin $allowedSids) {
+        Fail "$Description is not protected and owned by an administrator: $Path"
+    }
+    $writeMask = [Security.AccessControl.FileSystemRights]::WriteData -bor
+        [Security.AccessControl.FileSystemRights]::AppendData -bor
+        [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+        [Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+        [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [Security.AccessControl.FileSystemRights]::TakeOwnership
+    foreach ($rule in $acl.Access) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        if ($sid -notin $allowedSids -and ($rule.FileSystemRights -band $writeMask) -ne 0) {
+            Fail "$Description grants write or ownership rights outside the administrator set: $Path"
         }
     }
 }
 
-function Invoke-Compose([string[]]$ComposeArgs) {
+function Acquire-StorageLock {
+    param(
+        [string]$DeploymentId = '',
+        [int]$TimeoutSeconds = 120
+    )
+    $depId = if (-not [string]::IsNullOrWhiteSpace($DeploymentId)) {
+        $DeploymentId.Trim()
+    } else {
+        Get-EnvFileValue (Join-Path $ScriptRoot '.env') 'OSCAR_DEPLOYMENT_ID' 'uninitialized'
+    }
+    if (-not (Test-ValidLockDeploymentId $depId)) {
+        Fail "OSCAR_DEPLOYMENT_ID is invalid; refusing to acquire deployment storage lock: $depId"
+    }
+    $waitSec = $TimeoutSeconds
+    if (-not [string]::IsNullOrWhiteSpace($env:OSCAR_USB_LOCK_WAIT_SECONDS) -and $env:OSCAR_USB_LOCK_WAIT_SECONDS -match '^[0-9]+$') {
+        $waitSec = [int]$env:OSCAR_USB_LOCK_WAIT_SECONDS
+    }
+    $lockDir = if (($env:OSCAR_USB_BACKUP_ALLOW_NONADMIN -eq '1' -or $env:OSCAR_STORAGE_TEST_MODE -eq '1') -and -not [string]::IsNullOrWhiteSpace($env:OSCAR_STORAGE_LOCK_DIR)) {
+        [System.IO.Path]::GetFullPath($env:OSCAR_STORAGE_LOCK_DIR)
+    } else {
+        Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) 'OSCAR\StorageLocks'
+    }
+    $lockDir = Assert-SafeOperatorPath $lockDir 'Storage lock directory'
+    if (Test-Path -LiteralPath $lockDir) {
+        $dirItem = Get-Item -LiteralPath $lockDir -Force
+        if (-not $dirItem.PSIsContainer -or (($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            Fail "Storage lock directory is unsafe: $lockDir"
+        }
+    } else {
+        New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
+    }
+    $lockDir = Assert-SafeOperatorPath $lockDir 'Storage lock directory'
+    Protect-AdministratorLockPath -Path $lockDir -IsDirectory
+
+    $lockPath = Join-Path $lockDir "$depId.lock"
+    $deadline = (Get-Date).AddSeconds($waitSec)
+    while ($true) {
+        if (Test-Path -LiteralPath $lockPath) {
+            Assert-AdministratorLockFile $lockPath 'Storage administration lock'
+        } else {
+            try {
+                $created = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                $created.Dispose()
+                Protect-AdministratorLockPath -Path $lockPath
+            } catch [System.IO.IOException] {
+                # Concurrent creator won the race; validate and attempt exclusive open below.
+            }
+        }
+        $stream = $null
+        try {
+            $stream = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $ownerLine = $Utf8NoBom.GetBytes("pid=$PID acquired=$([DateTime]::UtcNow.ToString('o'))`n")
+            $stream.SetLength(0)
+            $stream.Write($ownerLine, 0, $ownerLine.Length)
+            $stream.Flush($true)
+            return $stream
+        } catch [System.IO.IOException] {
+            if ($null -ne $stream) { $stream.Dispose() }
+            if ((Get-Date) -ge $deadline) {
+                Fail "Another OSCAR storage or backup operation is holding lock $lockPath."
+            }
+            Start-Sleep -Seconds 1
+        } catch {
+            if ($null -ne $stream) { $stream.Dispose() }
+            throw
+        }
+    }
+}
+
+function Invoke-Compose {
+    param(
+        [Parameter(Mandatory = $true, Position = 0)][string[]]$ComposeArgs,
+        [switch]$AllowFailure
+    )
     $envFile = Join-Path $ScriptRoot '.env'
     $composeFile = Join-Path $ScriptRoot 'compose.yaml'
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & docker compose --project-name oscar --project-directory $ScriptRoot --env-file $envFile --file $composeFile @ComposeArgs
-        if ($LASTEXITCODE -ne 0) {
-            Fail "docker compose $($ComposeArgs -join ' ') failed with exit code $LASTEXITCODE."
+        if ($AllowFailure) {
+            & docker compose --project-name oscar --project-directory $ScriptRoot --env-file $envFile --file $composeFile @ComposeArgs *> $null
+        } else {
+            & docker compose --project-name oscar --project-directory $ScriptRoot --env-file $envFile --file $composeFile @ComposeArgs
+            if ($LASTEXITCODE -ne 0) {
+                Fail "docker compose $($ComposeArgs -join ' ') failed with exit code $LASTEXITCODE."
+            }
         }
     } finally {
         $ErrorActionPreference = $prev
@@ -609,12 +1009,12 @@ function Invoke-PrepareDrive([string[]]$Tokens) {
     $i = 0
     while ($i -lt $Tokens.Count) {
         switch -Regex ($Tokens[$i]) {
-            '^(-DriveLetter|--drive-letter)$' { $driveLetter = $Tokens[$i + 1]; $i += 2; continue }
-            '^(-Path|--path)$'                { $pathOnly = $Tokens[$i + 1]; $i += 2; continue }
+            '^(-DriveLetter|--drive-letter)$' { $driveLetter = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
+            '^(-Path|--path)$'                { $pathOnly = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
             '^(-Format|--format)$'            { $doFormat = $true; $i += 1; continue }
-            '^(-Mode|--mode)$'                { $mode = $Tokens[$i + 1].ToLowerInvariant(); $i += 2; continue }
-            '^(-IntervalMinutes|--interval-minutes)$' { $interval = [int]$Tokens[$i + 1]; $i += 2; continue }
-            '^(-Confirm|--confirm)$'          { $confirm = $Tokens[$i + 1]; $i += 2; continue }
+            '^(-Mode|--mode)$'                { $mode = (Get-RequiredOptionValue $Tokens $i).ToLowerInvariant(); $i += 2; continue }
+            '^(-IntervalMinutes|--interval-minutes)$' { $interval = Get-RequiredIntOptionValue $Tokens $i; $i += 2; continue }
+            '^(-Confirm|--confirm)$'          { $confirm = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
             '^(-SkipInitialSync|--skip-initial-sync)$' { $skipSync = $true; $i += 1; continue }
             default { Fail "Unknown prepare-drive option: $($Tokens[$i])" }
         }
@@ -690,7 +1090,7 @@ function Invoke-PrepareDrive([string[]]$Tokens) {
             '-i', '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges',
             '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m',
             '--user', '0:0', '--entrypoint', 'sh', "oscar:$ver", '-eu', '-c',
-            'mkdir -p /tmp/in /tmp/h && tar -C /tmp/in -xf - && bash /tmp/in/oscar-usb-backup-engine.sh write-helpers /tmp/h && tar -C /tmp/h -cf - .'
+            'mkdir -p /tmp/in /tmp/h && tar -C /tmp/in -xf - && bash /tmp/in/oscar-usb-backup-engine.sh write-helpers /tmp/h && tar -C /tmp/h -cf - README-DATA-ADMIN.txt COPY-TO-ANOTHER-DRIVE.bat copy-to-another-drive.sh'
         ),
         @('-C', (Format-TarDirectoryArg $targetRoot), '-xf', '-')
     )
@@ -719,7 +1119,7 @@ function Invoke-Mode([string[]]$Tokens) {
     $i = 1
     while ($i -lt $Tokens.Count) {
         if ($Tokens[$i] -match '^(-IntervalMinutes|--interval-minutes)$') {
-            $interval = [int]$Tokens[$i + 1]
+            $interval = Get-RequiredIntOptionValue $Tokens $i
             $i += 2
             continue
         }
@@ -752,8 +1152,12 @@ function Invoke-Mode([string[]]$Tokens) {
     }
 }
 
-function Resolve-SnapshotPostgresTarPath([string]$BackupRoot, [string]$SnapId) {
-    $snapDir = Join-Path $BackupRoot "snapshots\$SnapId"
+function Resolve-SnapshotPostgresTarPath([string]$BackupRoot, [string]$SnapId, [string]$SnapDirOverride = '') {
+    $snapDir = if (-not [string]::IsNullOrWhiteSpace($SnapDirOverride)) {
+        $SnapDirOverride
+    } else {
+        Join-Path $BackupRoot "snapshots\$SnapId"
+    }
     $legacyTar = Join-Path $snapDir 'postgres.tar'
     if (Test-Path -LiteralPath $legacyTar -PathType Leaf) {
         return $legacyTar
@@ -770,6 +1174,27 @@ function Resolve-SnapshotPostgresTarPath([string]$BackupRoot, [string]$SnapId) {
         }
     }
     Fail "Could not locate PostgreSQL base backup archive for snapshot $SnapId."
+}
+
+function Get-ArchiveDayTreeSignature([string]$DayDir) {
+    $rootFull = [System.IO.Path]::GetFullPath($DayDir).TrimEnd('\', '/')
+    $prefixLen = $rootFull.Length + 1
+    $entries = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($f in @(Get-ChildItem -LiteralPath $rootFull -Recurse -File -ErrorAction SilentlyContinue)) {
+        if ($null -eq $f) { continue }
+        if (($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        $rel = $f.FullName.Substring($prefixLen).Replace('\', '/')
+        [void]$entries.Add("$rel`t$($f.Length)")
+    }
+    $entries.Sort([System.StringComparer]::Ordinal)
+    $payload = if ($entries.Count -gt 0) { ($entries.ToArray() -join "`n") + "`n" } else { '' }
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha256.ComputeHash($Utf8NoBom.GetBytes($payload))
+        return ([System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant())
+    } finally {
+        $sha256.Dispose()
+    }
 }
 
 function Get-AdaptivePgBaseBackupIntervalMinutes([long]$DbBytes) {
@@ -811,6 +1236,13 @@ function Invoke-Sync([string[]]$Tokens) {
     $stateStageVol = $null
     $winStageIn = $null
     $winStageOut = $null
+    $backupRoot = ''
+    $snapId = ''
+    $workDir = ''
+    $finalSnapDir = ''
+    $stagedCatalogPath = ''
+    $committed = $false
+    $createdUncommittedPacks = New-Object 'System.Collections.Generic.List[string]'
     try {
         $envFile = Join-Path $ScriptRoot '.env'
         $depId = Get-EnvFileValue $envFile 'OSCAR_DEPLOYMENT_ID' ''
@@ -880,7 +1312,9 @@ function Invoke-Sync([string[]]$Tokens) {
             $pgPackSha = ''
             $reusedPgPack = $false
             $syncMode = 'full'
+            $prevSnapId = ''
             $prevLiveGzHost = ''
+            $prevPackIdx = ''
             $latestPath = Join-Path $backupRoot 'LATEST'
             if (Test-Path -LiteralPath $latestPath -PathType Leaf) {
                 $prevSnapId = Get-EnvFileValue $latestPath 'snapshot_id' ''
@@ -889,11 +1323,14 @@ function Invoke-Sync([string[]]$Tokens) {
                     if ((Test-Path -LiteralPath $candLiveGz -PathType Leaf) -and ((Get-Item -LiteralPath $candLiveGz).Length -gt 0)) {
                         $prevLiveGzHost = $candLiveGz
                     }
+                    $candPackIdx = Join-Path $backupRoot "snapshots\$prevSnapId\pack-index.txt"
+                    if ((Test-Path -LiteralPath $candPackIdx -PathType Leaf) -and ((Get-Item -LiteralPath $candPackIdx).Length -gt 0)) {
+                        $prevPackIdx = $candPackIdx
+                    }
                     if ($scheduled -and (-not $quiesce) -and ([string]$cfg.mode -ceq 'continual')) {
                         $syncMode = 'incremental'
                         $pgIntervalMin = Get-AdaptivePgBaseBackupIntervalMinutes $pgDbBytes
-                        $prevPackIdx = Join-Path $backupRoot "snapshots\$prevSnapId\pack-index.txt"
-                        if ($pgIntervalMin -gt 0 -and (Test-Path -LiteralPath $prevPackIdx -PathType Leaf)) {
+                        if ($pgIntervalMin -gt 0 -and -not [string]::IsNullOrWhiteSpace($prevPackIdx)) {
                             foreach ($pl in [System.IO.File]::ReadAllLines($prevPackIdx)) {
                                 if ($pl -match '^([0-9a-f]{64})  (packs/postgres/pg-.+\.tar)$') {
                                     $prevPgFile = Join-Path $backupRoot ($Matches[2] -replace '/', '\')
@@ -919,8 +1356,10 @@ function Invoke-Sync([string[]]$Tokens) {
             if (-not $reusedPgPack) {
                 $pgStageVol = "oscar_usb_pgstage_$randHex"
                 & docker volume create $pgStageVol | Out-Null
+                if ($LASTEXITCODE -ne 0) { Fail "Failed creating PostgreSQL staging volume $pgStageVol (exit $LASTEXITCODE)." }
                 & docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --user 0:0 --entrypoint sh `
                     --volume "${pgStageVol}:/pgbackup" $pgImg -eu -c 'rm -rf /pgbackup/* && chown 999:999 /pgbackup && chmod 0700 /pgbackup'
+                if ($LASTEXITCODE -ne 0) { Fail "Failed initializing PostgreSQL staging volume (exit $LASTEXITCODE)." }
                 $bbRes = Invoke-FileToProcess $pgPassFile 'docker' @(
                     'run', '--rm',
                     '--label', 'com.docker.compose.project=oscar-usb-backup',
@@ -956,11 +1395,62 @@ function Invoke-Sync([string[]]$Tokens) {
                 Move-Item -LiteralPath $pgTarTmp -Destination $pgTarFinal -Force
                 $pgPackSha = Get-FileSha256Lower $pgTarFinal
                 [System.IO.File]::WriteAllText("$pgTarFinal.sha256", "$pgPackSha  $pgPackName`n", $Utf8NoBom)
+                [void]$createdUncommittedPacks.Add($pgPackRel)
                 & docker volume rm -f $pgStageVol 2>$null | Out-Null
                 $pgStageVol = $null
             }
 
-            # 2. Native Windows NTFS Incremental Parquet Pack Sync (ZERO WSL2 9p hops!)
+            $catalogFile = Join-Path $statePacksDir 'catalog.tsv'
+            $fullScanMarkerFile = Join-Path $statePacksDir '.last-full-scan-epoch'
+            $incScanMarkerFile = Join-Path $statePacksDir '.last-inc-scan-epoch'
+            $catalogSnapFile = Join-Path $statePacksDir '.catalog-snapshot-id'
+            $fullScanIntervalSec = 86400L
+            if (-not [string]::IsNullOrWhiteSpace($env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS) -and $env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS -match '^[0-9]+$') {
+                $fullScanIntervalSec = [long]$env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS
+            }
+            # A [DateTime] cast of a '...Z' string yields local time, which skews the epoch by the host's UTC offset.
+            $scanEpochOrigin = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            $nowEpochSec = [long][Math]::Floor(([DateTime]::UtcNow - $scanEpochOrigin).TotalSeconds)
+            $lastFullEpoch = 0L
+            $lastIncEpoch = 0L
+            $catalogSnapId = ''
+            if (Test-Path -LiteralPath $fullScanMarkerFile -PathType Leaf) {
+                $rawF = ([System.IO.File]::ReadAllText($fullScanMarkerFile)).Trim()
+                if ($rawF -match '^[0-9]+$') { $lastFullEpoch = [long]$rawF }
+            }
+            if (Test-Path -LiteralPath $incScanMarkerFile -PathType Leaf) {
+                $rawI = ([System.IO.File]::ReadAllText($incScanMarkerFile)).Trim()
+                if ($rawI -match '^[0-9]+$') { $lastIncEpoch = [long]$rawI }
+            }
+            if (Test-Path -LiteralPath $catalogSnapFile -PathType Leaf) {
+                $catalogSnapId = ([System.IO.File]::ReadAllText($catalogSnapFile)).Trim()
+            }
+            $useFastArchiveInc = ($syncMode -ceq 'incremental') `
+                -and ($lastFullEpoch -gt 0L) -and ($lastIncEpoch -gt 0L) -and ($fullScanIntervalSec -gt 0L) `
+                -and ($nowEpochSec -ge $lastFullEpoch) -and (($nowEpochSec - $lastFullEpoch) -lt $fullScanIntervalSec)
+            $sinceEpochSec = if ($lastIncEpoch -gt 120L) { $lastIncEpoch - 120L } else { 0L }
+            $sinceUtc = $scanEpochOrigin.AddSeconds($sinceEpochSec)
+            $useFastIncrementalState = $useFastArchiveInc `
+                -and (Test-Path -LiteralPath $catalogFile -PathType Leaf) `
+                -and ((Get-Item -LiteralPath $catalogFile).Length -gt 0) `
+                -and (-not [string]::IsNullOrWhiteSpace($prevLiveGzHost)) `
+                -and (-not [string]::IsNullOrWhiteSpace($prevPackIdx)) `
+                -and ([string]::IsNullOrWhiteSpace($catalogSnapId) -or ($catalogSnapId -ceq $prevSnapId))
+            $stateScanKind = if ($useFastIncrementalState) { 'incremental' } else { 'full' }
+
+            # Map UTC date -> currently committed archive pack name from LATEST so unchanged
+            # dates reuse their active pack and compacted/modified dates write a new generation
+            # pack without overwriting or deleting any pack referenced by LATEST before commit.
+            $prevArchivePackByDate = @{}
+            if (-not [string]::IsNullOrWhiteSpace($prevPackIdx)) {
+                foreach ($pl in [System.IO.File]::ReadAllLines($prevPackIdx)) {
+                    if ($pl -match '^[0-9a-f]{64}  packs/archive/(archive-([0-9]{4}-[0-9]{2}-[0-9]{2})(?:-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})?\.tar)$') {
+                        $prevArchivePackByDate[$Matches[2]] = $Matches[1]
+                    }
+                }
+            }
+
+            # 2. Native Windows NTFS Incremental Parquet Pack Sync (Copy-on-Write + .tree signature, ZERO WSL2 9p hops!)
             $packIndexList = New-Object System.Collections.Generic.List[string]
             $packIndexList.Add("$pgPackSha  $pgPackRel")
             $recentArchiveItems = New-Object System.Collections.Generic.List[string]
@@ -969,23 +1459,79 @@ function Invoke-Sync([string[]]$Tokens) {
                 foreach ($dir in @(Get-ChildItem -LiteralPath $obsRoot -Directory -Filter 'date=*' | Sort-Object Name)) {
                     $base = $dir.Name
                     $dateStr = $base.Substring('date='.Length)
-                    $partials = @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -Filter '*.partial*' -ErrorAction SilentlyContinue)
-                    if ($dateStr -match '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' -and ([string]::CompareOrdinal($dateStr, $yesterdayUtc) -lt 0) -and $partials.Count -eq 0) {
-                        $packName = "archive-$dateStr.tar"
-                        $packPath = Join-Path $archivePacksDir $packName
-                        $shaPath = "$packPath.sha256"
-                        if (-not (Test-Path -LiteralPath $packPath) -or -not (Test-Path -LiteralPath $shaPath)) {
-                            $tmpPack = "$packPath.tmp"
-                            if (Test-Path -LiteralPath $tmpPack) { Remove-Item -LiteralPath $tmpPack -Force }
-                            & $TarExe -C (Format-TarDirectoryArg $archiveReal) -cf $tmpPack "datasets/observations/$base"
-                            if ($LASTEXITCODE -ne 0) { Fail "Failed creating cold archive pack $packName" }
-                            Move-Item -LiteralPath $tmpPack -Destination $packPath -Force
-                            $sha = Get-FileSha256Lower $packPath
-                            [System.IO.File]::WriteAllText($shaPath, "$sha  $packName`n", $Utf8NoBom)
-                        } else {
-                            $sha = ([System.IO.File]::ReadAllText($shaPath).Split(' ')[0]).Trim()
+                    if ($dateStr -match '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' -and ([string]::CompareOrdinal($dateStr, $yesterdayUtc) -lt 0)) {
+                        $curPackName = ''
+                        if ($prevArchivePackByDate.ContainsKey($dateStr)) {
+                            $curPackName = $prevArchivePackByDate[$dateStr]
+                        } elseif ([string]::IsNullOrWhiteSpace($prevPackIdx) -and (Test-Path -LiteralPath (Join-Path $archivePacksDir "archive-$dateStr.tar") -PathType Leaf)) {
+                            $curPackName = "archive-$dateStr.tar"
                         }
-                        $packIndexList.Add("$sha  packs/archive/$packName")
+                        $curPackPath = if (-not [string]::IsNullOrWhiteSpace($curPackName)) { Join-Path $archivePacksDir $curPackName } else { '' }
+                        if ($useFastArchiveInc -and -not [string]::IsNullOrWhiteSpace($curPackPath) `
+                            -and (Test-Path -LiteralPath $curPackPath -PathType Leaf) `
+                            -and (Test-Path -LiteralPath "$curPackPath.sha256" -PathType Leaf) `
+                            -and (Test-Path -LiteralPath "$curPackPath.tree" -PathType Leaf)) {
+                            $dirDirty = ($dir.LastWriteTimeUtc -ge $sinceUtc)
+                            if (-not $dirDirty) {
+                                foreach ($subEntry in @(Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction SilentlyContinue)) {
+                                    if ($subEntry.LastWriteTimeUtc -ge $sinceUtc) {
+                                        $dirDirty = $true
+                                        break
+                                    }
+                                }
+                            }
+                            if (-not $dirDirty) {
+                                $cachedSha = ([System.IO.File]::ReadAllText("$curPackPath.sha256").Split(' ')[0]).Trim()
+                                if ($cachedSha -match '^[0-9a-f]{64}$') {
+                                    $packIndexList.Add("$cachedSha  packs/archive/$curPackName")
+                                    continue
+                                }
+                            }
+                        }
+
+                        $partials = @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -Filter '*.partial*' -ErrorAction SilentlyContinue)
+                        if ($partials.Count -eq 0) {
+                            $treeSig = Get-ArchiveDayTreeSignature $dir.FullName
+                            $reuseCur = $false
+                            $packName = ''
+                            $sha = ''
+                            if (-not [string]::IsNullOrWhiteSpace($curPackPath) `
+                                -and (Test-Path -LiteralPath $curPackPath -PathType Leaf) `
+                                -and (Test-Path -LiteralPath "$curPackPath.sha256" -PathType Leaf) `
+                                -and (Test-Path -LiteralPath "$curPackPath.tree" -PathType Leaf)) {
+                                $existingTree = ([System.IO.File]::ReadAllText("$curPackPath.tree")).Trim()
+                                if ($existingTree -ceq $treeSig) {
+                                    $existingSha = ([System.IO.File]::ReadAllText("$curPackPath.sha256").Split(' ')[0]).Trim()
+                                    if ($existingSha -match '^[0-9a-f]{64}$') {
+                                        $packName = $curPackName
+                                        $sha = $existingSha
+                                        $reuseCur = $true
+                                    }
+                                }
+                            }
+                            if (-not $reuseCur) {
+                                $defaultPackName = "archive-$dateStr.tar"
+                                $defaultPackPath = Join-Path $archivePacksDir $defaultPackName
+                                if ([string]::IsNullOrWhiteSpace($curPackName) -and -not (Test-Path -LiteralPath $defaultPackPath)) {
+                                    $packName = $defaultPackName
+                                } else {
+                                    $packName = "archive-$dateStr-$snapId.tar"
+                                }
+                                $packPath = Join-Path $archivePacksDir $packName
+                                $tmpPack = "$packPath.tmp"
+                                if (Test-Path -LiteralPath $tmpPack) { Remove-Item -LiteralPath $tmpPack -Force }
+                                & $TarExe -C (Format-TarDirectoryArg $archiveReal) -cf $tmpPack "datasets/observations/$base"
+                                if ($LASTEXITCODE -ne 0) { Fail "Failed creating cold archive pack $packName" }
+                                Move-Item -LiteralPath $tmpPack -Destination $packPath -Force
+                                $sha = Get-FileSha256Lower $packPath
+                                [System.IO.File]::WriteAllText("$packPath.sha256", "$sha  $packName`n", $Utf8NoBom)
+                                [System.IO.File]::WriteAllText("$packPath.tree", "$treeSig`n", $Utf8NoBom)
+                                [void]$createdUncommittedPacks.Add("packs/archive/$packName")
+                            }
+                            $packIndexList.Add("$sha  packs/archive/$packName")
+                        } else {
+                            $recentArchiveItems.Add("datasets/observations/$base")
+                        }
                     } else {
                         $recentArchiveItems.Add("datasets/observations/$base")
                     }
@@ -1015,38 +1561,10 @@ function Invoke-Sync([string[]]$Tokens) {
             # 3. Incremental State Volume Delta + Mutable State + Encrypted Secrets via native WSL2 staging volume (ZERO large 9p mounts!)
             $stateStageVol = "oscar_usb_statestage_$randHex"
             & docker volume create $stateStageVol | Out-Null
+            if ($LASTEXITCODE -ne 0) { Fail "Failed creating state staging volume $stateStageVol (exit $LASTEXITCODE)." }
             $winStageIn = Join-Path $env:TEMP "oscar-usb-in-$randHex"
             $winStageOut = Join-Path $env:TEMP "oscar-usb-out-$randHex"
             New-Item -ItemType Directory -Path $winStageIn, $winStageOut -Force | Out-Null
-
-            $catalogFile = Join-Path $statePacksDir 'catalog.tsv'
-            $fullScanMarkerFile = Join-Path $statePacksDir '.last-full-scan-epoch'
-            $incScanMarkerFile = Join-Path $statePacksDir '.last-inc-scan-epoch'
-            $fullScanIntervalSec = 86400L
-            if (-not [string]::IsNullOrWhiteSpace($env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS) -and $env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS -match '^[0-9]+$') {
-                $fullScanIntervalSec = [long]$env:OSCAR_USB_FULL_STATE_SCAN_INTERVAL_SECONDS
-            }
-            # A [DateTime] cast of a '...Z' string yields local time, which skews the epoch by the host's UTC offset.
-            $scanEpochOrigin = New-Object DateTime(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-            $nowEpochSec = [long][Math]::Floor(([DateTime]::UtcNow - $scanEpochOrigin).TotalSeconds)
-            $lastFullEpoch = 0L
-            $lastIncEpoch = 0L
-            if (Test-Path -LiteralPath $fullScanMarkerFile -PathType Leaf) {
-                $rawF = ([System.IO.File]::ReadAllText($fullScanMarkerFile)).Trim()
-                if ($rawF -match '^[0-9]+$') { $lastFullEpoch = [long]$rawF }
-            }
-            if (Test-Path -LiteralPath $incScanMarkerFile -PathType Leaf) {
-                $rawI = ([System.IO.File]::ReadAllText($incScanMarkerFile)).Trim()
-                if ($rawI -match '^[0-9]+$') { $lastIncEpoch = [long]$rawI }
-            }
-            $useFastIncrementalState = ($syncMode -ceq 'incremental') `
-                -and (Test-Path -LiteralPath $catalogFile -PathType Leaf) `
-                -and ((Get-Item -LiteralPath $catalogFile).Length -gt 0) `
-                -and (-not [string]::IsNullOrWhiteSpace($prevLiveGzHost)) `
-                -and ($lastFullEpoch -gt 0L) -and ($lastIncEpoch -gt 0L) -and ($fullScanIntervalSec -gt 0L) `
-                -and ($nowEpochSec -ge $lastFullEpoch) -and (($nowEpochSec - $lastFullEpoch) -lt $fullScanIntervalSec)
-            $stateScanKind = if ($useFastIncrementalState) { 'incremental' } else { 'full' }
-            $sinceEpochSec = if ($lastIncEpoch -gt 120L) { $lastIncEpoch - 120L } else { 0L }
 
             if (Test-Path -LiteralPath $catalogFile) {
                 Copy-Item -LiteralPath $catalogFile -Destination (Join-Path $winStageIn 'catalog.tsv') -Force
@@ -1193,7 +1711,7 @@ fi
         --exclude='./archive' --exclude='./backups' --exclude='./duckdb-tmp' \
         --exclude='./lib' --exclude='./web' --exclude='./rules' --exclude='./models' \
         --exclude='./documentation' --exclude='./trusted_certificates' --exclude='./config' \
-        --exclude='./logback.xml' --exclude='./.cache' --exclude='./logs' \
+        --exclude='./logback.xml' --exclude='./.cache' --exclude='./.javacpp' --exclude='./logs' \
         --exclude='./.moduledata/usb-backup-control' \
         --exclude='./files/videos/clips' --exclude='./files/videos/streams' \
         --exclude='./files/dailyfiles' --exclude='./files/.dailyfile-journal/segments' \
@@ -1282,10 +1800,14 @@ tar --format=ustar -C /stage/out -cf /stage/out/meta.tar "${meta_items[@]}"
                     }
                     $newPackName = ('pack-{0}-{1:D6}.tar' -f $todayUtc, $nextSeq)
                     $newPackDest = Join-Path $statePacksDir $newPackName
-                    & docker cp "${copyHolderCid}:/stage/out/new-state-pack.tar" $newPackDest
-                    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $newPackDest)) { Fail 'Failed copying new-state-pack.tar onto USB target.' }
+                    $newPackTmp = "$newPackDest.tmp"
+                    if (Test-Path -LiteralPath $newPackTmp) { Remove-Item -LiteralPath $newPackTmp -Force }
+                    & docker cp "${copyHolderCid}:/stage/out/new-state-pack.tar" $newPackTmp
+                    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $newPackTmp)) { Fail 'Failed copying new-state-pack.tar onto USB target.' }
+                    Move-Item -LiteralPath $newPackTmp -Destination $newPackDest -Force
                     $npSha = Get-FileSha256Lower $newPackDest
                     [System.IO.File]::WriteAllText("$newPackDest.sha256", "$npSha  $newPackName`n", $Utf8NoBom)
+                    [void]$createdUncommittedPacks.Add("packs/state/$newPackName")
                     $keptContent = $keptContent.Replace('__NEW_PACK__', $newPackName)
                 }
             } finally {
@@ -1293,15 +1815,14 @@ tar --format=ustar -C /stage/out -cf /stage/out/meta.tar "${meta_items[@]}"
             }
             & docker volume rm -f $stateStageVol 2>$null | Out-Null
             $stateStageVol = $null
-            [System.IO.File]::WriteAllText($catalogFile, $keptContent, $Utf8NoBom)
-            [System.IO.File]::WriteAllText($incScanMarkerFile, "$nowEpochSec`n", $Utf8NoBom)
-            if (-not $useFastIncrementalState) {
-                [System.IO.File]::WriteAllText($fullScanMarkerFile, "$nowEpochSec`n", $Utf8NoBom)
-            }
 
-            # Collect referenced state packs & garbage-collect unreferenced state packs on full sweeps
+            # Stage updated state catalog; never mutate live catalog.tsv or delete any unreferenced
+            # packs before the candidate snapshot passes verification and LATEST commits atomically.
+            $stagedCatalogPath = Join-Path $statePacksDir ".staged-$snapId-catalog.tsv"
+            [System.IO.File]::WriteAllText($stagedCatalogPath, $keptContent, $Utf8NoBom)
+
             $refSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-            foreach ($line in [System.IO.File]::ReadAllLines($catalogFile)) {
+            foreach ($line in [System.IO.File]::ReadAllLines($stagedCatalogPath)) {
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
                 $cols = $line.Split("`t")
                 if ($cols.Count -ge 4) { [void]$refSet.Add($cols[3].Trim()) }
@@ -1315,9 +1836,6 @@ tar --format=ustar -C /stage/out -cf /stage/out/meta.tar "${meta_items[@]}"
                     }
                     $spSha = ([System.IO.File]::ReadAllText($shaFile).Split(' ')[0]).Trim()
                     $packIndexList.Add("$spSha  packs/state/$($sp.Name)")
-                } elseif (-not $useFastIncrementalState) {
-                    Remove-Item -LiteralPath $sp.FullName -Force -ErrorAction SilentlyContinue
-                    Remove-Item -LiteralPath "$($sp.FullName).sha256" -Force -ErrorAction SilentlyContinue
                 }
             }
 
@@ -1352,7 +1870,7 @@ tar --format=ustar -C /stage/out -cf /stage/out/meta.tar "${meta_items[@]}"
 "@.Replace("`r`n", "`n") + "`n"
             [System.IO.File]::WriteAllText((Join-Path $workDir 'epoch.json'), $epochJson, $Utf8NoBom)
 
-            # 4. Native SHA256SUMS + HMAC-SHA256 + Atomic LATEST Commit
+            # 4. Native SHA256SUMS + HMAC-SHA256 -> Pre-Commit Verification -> Atomic LATEST Commit -> Post-Commit GC
             $sumLines = New-Object System.Collections.Generic.List[string]
             foreach ($f in @(Get-ChildItem -LiteralPath $workDir -File | Where-Object { $_.Name -cnotin @('SHA256SUMS', 'SHA256SUMS.hmac', 'VERIFIED') } | Sort-Object Name)) {
                 $h = Get-FileSha256Lower $f.FullName
@@ -1362,6 +1880,9 @@ tar --format=ustar -C /stage/out -cf /stage/out/meta.tar "${meta_items[@]}"
             [System.IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), $Utf8NoBom)
             $sumsMac = Get-HmacBase64 ([System.IO.File]::ReadAllBytes($sumsPath)) $keyPath
             [System.IO.File]::WriteAllText((Join-Path $workDir 'SHA256SUMS.hmac'), "$sumsMac`n", $Utf8NoBom)
+
+            # Verify staged snapshot BEFORE moving, stamping VERIFIED, advancing LATEST, or deleting any previous snapshot/packs.
+            Test-UsbSnapshotPayload -BackupRoot $backupRoot -SnapId $snapId -SnapDir $workDir -KeyFull $keyPath
 
             $finalSnapDir = Join-Path $snapshotsDir $snapId
             Move-Item -LiteralPath $workDir -Destination $finalSnapDir -Force
@@ -1373,18 +1894,73 @@ tar --format=ustar -C /stage/out -cf /stage/out/meta.tar "${meta_items[@]}"
             [System.IO.File]::WriteAllText($latestTmp, "${latestBody}hmac_sha256=$latestMac`n", $Utf8NoBom)
             Move-Item -LiteralPath $latestTmp -Destination (Join-Path $backupRoot 'LATEST') -Force
 
-            foreach ($oldDir in @(Get-ChildItem -LiteralPath $snapshotsDir -Directory | Where-Object { $_.Name -cne $snapId })) {
+            # Confirm LATEST pointer readback matches expected snapshot and HMAC before committing catalog or running GC
+            $readBackLatest = ([System.IO.File]::ReadAllText((Join-Path $backupRoot 'LATEST'))).Replace("`r`n", "`n")
+            $rbLines = @($readBackLatest -split "`n" | Where-Object { $_ -ne '' })
+            $rbSnap = Get-EnvFileValue (Join-Path $backupRoot 'LATEST') 'snapshot_id' ''
+            $rbMac = Get-EnvFileValue (Join-Path $backupRoot 'LATEST') 'hmac_sha256' ''
+            $rbCheckMac = if ($rbLines.Count -ge 4) { Get-HmacBase64 ($Utf8NoBom.GetBytes(($rbLines[0..2] -join "`n") + "`n")) $keyPath } else { '' }
+            if ($rbSnap -cne $snapId -or $rbMac -cne $rbCheckMac) {
+                Fail "Post-write LATEST pointer verification failed for $snapId; aborting post-commit GC."
+            }
+            $committed = $true
+
+            # Commit staged catalog and scan watermarks strictly after LATEST is committed
+            Move-Item -LiteralPath $stagedCatalogPath -Destination $catalogFile -Force
+            $stagedCatalogPath = ''
+            [System.IO.File]::WriteAllText($incScanMarkerFile, "$nowEpochSec`n", $Utf8NoBom)
+            if (-not $useFastIncrementalState) {
+                [System.IO.File]::WriteAllText($fullScanMarkerFile, "$nowEpochSec`n", $Utf8NoBom)
+            }
+            [System.IO.File]::WriteAllText($catalogSnapFile, "$snapId`n", $Utf8NoBom)
+
+            # Post-commit GC: prune prior snapshots, stale .partial dirs, and unreferenced PG/archive/state packs
+            $committedPackRelSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+            foreach ($pl in [System.IO.File]::ReadAllLines((Join-Path $finalSnapDir 'pack-index.txt'))) {
+                if ($pl -match '^[0-9a-f]{64}  (.+)$') {
+                    [void]$committedPackRelSet.Add($Matches[1])
+                }
+            }
+            foreach ($oldDir in @(Get-ChildItem -LiteralPath $snapshotsDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -cne $snapId })) {
                 Remove-Item -LiteralPath $oldDir.FullName -Recurse -Force -ErrorAction SilentlyContinue
             }
             if (Test-Path -LiteralPath $pgPacksDir -PathType Container) {
-                $activePgName = Split-Path -Leaf $pgPackRel
-                foreach ($oldPg in @(Get-ChildItem -LiteralPath $pgPacksDir -File -Filter 'pg-*.tar' -ErrorAction SilentlyContinue | Where-Object { $_.Name -cne $activePgName })) {
-                    Remove-Item -LiteralPath $oldPg.FullName -Force -ErrorAction SilentlyContinue
-                    Remove-Item -LiteralPath "$($oldPg.FullName).sha256" -Force -ErrorAction SilentlyContinue
+                foreach ($oldPg in @(Get-ChildItem -LiteralPath $pgPacksDir -File -Filter 'pg-*.tar' -ErrorAction SilentlyContinue)) {
+                    if (-not $committedPackRelSet.Contains("packs/postgres/$($oldPg.Name)")) {
+                        Remove-Item -LiteralPath $oldPg.FullName -Force -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath "$($oldPg.FullName).sha256" -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                foreach ($tmpPg in @(Get-ChildItem -LiteralPath $pgPacksDir -File -Filter '*.tmp' -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $tmpPg.FullName -Force -ErrorAction SilentlyContinue
                 }
             }
-
-            Invoke-Verify @('-From', $targetRoot, '-BackupKey', $keyPath) | Out-Null
+            if (Test-Path -LiteralPath $archivePacksDir -PathType Container) {
+                foreach ($oldArch in @(Get-ChildItem -LiteralPath $archivePacksDir -File -Filter 'archive-*.tar' -ErrorAction SilentlyContinue)) {
+                    if (-not $committedPackRelSet.Contains("packs/archive/$($oldArch.Name)")) {
+                        Remove-Item -LiteralPath $oldArch.FullName -Force -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath "$($oldArch.FullName).sha256" -Force -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath "$($oldArch.FullName).tree" -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                foreach ($tmpArch in @(Get-ChildItem -LiteralPath $archivePacksDir -File -Filter '*.tmp' -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $tmpArch.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if (Test-Path -LiteralPath $statePacksDir -PathType Container) {
+                foreach ($oldSt in @(Get-ChildItem -LiteralPath $statePacksDir -File -Filter 'pack-*.tar' -ErrorAction SilentlyContinue)) {
+                    if (-not $committedPackRelSet.Contains("packs/state/$($oldSt.Name)")) {
+                        Remove-Item -LiteralPath $oldSt.FullName -Force -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath "$($oldSt.FullName).sha256" -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                foreach ($tmpSt in @(Get-ChildItem -LiteralPath $statePacksDir -File -Filter '*.tmp' -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $tmpSt.FullName -Force -ErrorAction SilentlyContinue
+                }
+                foreach ($staleStaged in @(Get-ChildItem -LiteralPath $statePacksDir -File -Filter '.staged-*' -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $staleStaged.FullName -Force -ErrorAction SilentlyContinue
+                }
+            }
         } finally {
             if ($quiesce) {
                 Invoke-Compose @('up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240', 'oscar', 'gateway')
@@ -1393,6 +1969,38 @@ tar --format=ustar -C /stage/out -cf /stage/out/meta.tar "${meta_items[@]}"
         $dtLabel = if ($quiesce) { 'brief quiesce' } else { '0s - remained online' }
         Write-Host "Incremental backup sync COMPLETE: snapshot=$snapId (portal downtime: $dtLabel)" -ForegroundColor Green
     } finally {
+        if (-not $committed -and -not [string]::IsNullOrWhiteSpace($backupRoot) -and -not [string]::IsNullOrWhiteSpace($snapId)) {
+            $curLatestPath = Join-Path $backupRoot 'LATEST'
+            $curLatestSnap = if (Test-Path -LiteralPath $curLatestPath -PathType Leaf) { Get-EnvFileValue $curLatestPath 'snapshot_id' '' } else { '' }
+            if ($curLatestSnap -cne $snapId) {
+                if (-not [string]::IsNullOrWhiteSpace($workDir) -and (Test-Path -LiteralPath $workDir)) {
+                    Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                if (-not [string]::IsNullOrWhiteSpace($finalSnapDir) -and (Test-Path -LiteralPath $finalSnapDir)) {
+                    Remove-Item -LiteralPath $finalSnapDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                if (-not [string]::IsNullOrWhiteSpace($stagedCatalogPath) -and (Test-Path -LiteralPath $stagedCatalogPath)) {
+                    Remove-Item -LiteralPath $stagedCatalogPath -Force -ErrorAction SilentlyContinue
+                }
+                $latestRefSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+                if (-not [string]::IsNullOrWhiteSpace($curLatestSnap)) {
+                    $curLatestIdx = Join-Path $backupRoot "snapshots\$curLatestSnap\pack-index.txt"
+                    if (Test-Path -LiteralPath $curLatestIdx -PathType Leaf) {
+                        foreach ($li in [System.IO.File]::ReadAllLines($curLatestIdx)) {
+                            if ($li -match '^[0-9a-f]{64}  (.+)$') { [void]$latestRefSet.Add($Matches[1]) }
+                        }
+                    }
+                }
+                foreach ($relCreated in $createdUncommittedPacks) {
+                    if (-not $latestRefSet.Contains($relCreated)) {
+                        $fullCreated = Join-Path $backupRoot ($relCreated -replace '/', '\')
+                        Remove-Item -LiteralPath $fullCreated -Force -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath "$fullCreated.sha256" -Force -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath "$fullCreated.tree" -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
         if ($pgStageVol) { & docker volume rm -f $pgStageVol 2>$null | Out-Null }
         if ($stateStageVol) { & docker volume rm -f $stateStageVol 2>$null | Out-Null }
         if ($winStageIn) { Remove-Item -LiteralPath $winStageIn -Recurse -Force -ErrorAction SilentlyContinue }
@@ -1508,6 +2116,112 @@ function Invoke-Status {
     }
 }
 
+function Test-UsbSnapshotPayload {
+    param(
+        [Parameter(Mandatory = $true)][string]$BackupRoot,
+        [Parameter(Mandatory = $true)][string]$SnapId,
+        [Parameter(Mandatory = $true)][string]$SnapDir,
+        [Parameter(Mandatory = $true)][string]$KeyFull,
+        [switch]$Deep
+    )
+    if ($SnapId -notmatch '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$') { Fail "Invalid snapshot_id: $SnapId" }
+    if (-not (Test-Path -LiteralPath $SnapDir -PathType Container)) { Fail "Snapshot directory missing: $SnapDir" }
+    $sumsPath = Join-Path $SnapDir 'SHA256SUMS'
+    $sumsHmacPath = Join-Path $SnapDir 'SHA256SUMS.hmac'
+    if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf) -or -not (Test-Path -LiteralPath $sumsHmacPath -PathType Leaf)) {
+        Fail "Missing SHA256SUMS or SHA256SUMS.hmac in $SnapDir"
+    }
+    $expectedSumsMac = ([System.IO.File]::ReadAllText($sumsHmacPath)).Trim()
+    $actualSumsMac = Get-HmacBase64 ([System.IO.File]::ReadAllBytes($sumsPath)) $KeyFull
+    if ($actualSumsMac -cne $expectedSumsMac) {
+        Fail "Snapshot $SnapId SHA256SUMS.hmac authentication failed."
+    }
+    foreach ($line in [System.IO.File]::ReadAllLines($sumsPath)) {
+        if ($line -match '^([0-9a-f]{64})  \./(.+)$') {
+            $targetFile = Join-Path $SnapDir ($Matches[2] -replace '/','\')
+            if (-not (Test-Path -LiteralPath $targetFile -PathType Leaf)) { Fail "Missing snapshot file: $targetFile" }
+            if ((Get-FileSha256Lower $targetFile) -cne $Matches[1]) { Fail "SHA-256 mismatch: $targetFile" }
+        }
+    }
+    $hasPgPack = $false
+    $packIndexPath = Join-Path $SnapDir 'pack-index.txt'
+    if (-not (Test-Path -LiteralPath $packIndexPath -PathType Leaf)) { Fail "Missing pack-index.txt in $SnapDir" }
+    foreach ($line in [System.IO.File]::ReadAllLines($packIndexPath)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line.Contains('..') -or -not ($line -match '^([0-9a-f]{64})  (packs/(?:archive|state|postgres)/[A-Za-z0-9._-]+\.tar)$')) {
+            Fail "Malformed or unsafe pack-index.txt entry: $line"
+        }
+        $expectedPackSha = $Matches[1]
+        $relPack = $Matches[2]
+        if ($relPack -match '^packs/postgres/pg-.+\.tar$') { $hasPgPack = $true }
+        $fullPack = Join-Path $BackupRoot ($relPack -replace '/','\')
+        if (-not (Test-Path -LiteralPath $fullPack -PathType Leaf)) { Fail "Referenced pack is missing: $fullPack" }
+        $packItem = Get-Item -LiteralPath $fullPack -Force
+        if (($packItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Fail "Referenced pack must not be a reparse point: $fullPack"
+        }
+        if ($Deep -or -not (Test-Path -LiteralPath "$fullPack.sha256" -PathType Leaf)) {
+            if ((Get-FileSha256Lower $fullPack) -cne $expectedPackSha) { Fail "Deep SHA-256 mismatch in pack: $fullPack" }
+        } else {
+            $recSha = ([System.IO.File]::ReadAllText("$fullPack.sha256").Split(' ')[0]).Trim()
+            if ($recSha -cne $expectedPackSha) { Fail "Pack sidecar SHA-256 mismatch: $fullPack" }
+        }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $SnapDir 'postgres.tar') -PathType Leaf) -and -not $hasPgPack) {
+        Fail "Snapshot $SnapId is missing both postgres.tar and a packs/postgres/pg-*.tar entry."
+    }
+
+    # 2. Verify secret archive decryptability & pg_verifybackup via stdin streaming (ZERO 9p bind mounts!)
+    $ver = Get-OscarVersion
+    $encFile = Join-Path $SnapDir 'deployment-secrets.tar.gz.enc'
+    $verifySecStage = Join-Path $env:TEMP "oscar-usb-vsec-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+    New-Item -ItemType Directory -Path $verifySecStage -Force | Out-Null
+    Protect-OscarSecretPath -Path $verifySecStage -DockerUsersAccess 'None'
+    try {
+        Copy-Item -LiteralPath $KeyFull -Destination (Join-Path $verifySecStage 'backup-key.txt') -Force
+        Copy-Item -LiteralPath $encFile -Destination (Join-Path $verifySecStage 'secrets.enc') -Force
+        $vSecRc = Invoke-ProcessPipeline @($TarExe, 'docker') @(
+            @('-C', (Format-TarDirectoryArg $verifySecStage), '-cf', '-', '.'),
+            @(
+                'run', '--rm',
+                '--label', 'com.docker.compose.project=oscar-usb-backup',
+                '--label', 'com.docker.compose.service=usb-backup-engine',
+                '-i', '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges',
+                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m',
+                '--user', '0:0', '--entrypoint', 'sh', "oscar:$ver", '-eu', '-c',
+                'mkdir -p /tmp/in /tmp/s && tar -C /tmp/in -xf - && openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/tmp/in/backup-key.txt -in /tmp/in/secrets.enc | tar -C /tmp/s -xzf - && test -f /tmp/s/.env && test -f /tmp/s/tls/server.crt && test -f /tmp/s/tls/server.key'
+            )
+        )
+        if ($vSecRc -ne 0) { Fail 'Decrypted secret archive check failed.' }
+    } finally {
+        Remove-Item -LiteralPath $verifySecStage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $pgTar = Resolve-SnapshotPostgresTarPath $BackupRoot $SnapId $SnapDir
+    $pgVerifyVol = "oscar_usb_pgverify_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+    try {
+        & docker volume create $pgVerifyVol | Out-Null
+        if ($LASTEXITCODE -ne 0) { Fail "Failed creating PostgreSQL verification volume $pgVerifyVol (exit $LASTEXITCODE)." }
+        $pgStageRes = Invoke-FileToProcess $pgTar 'docker' @(
+            'run', '--rm',
+            '--label', 'com.docker.compose.project=oscar-usb-backup',
+            '--label', 'com.docker.compose.service=usb-backup-engine',
+            '-i', '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges',
+            '--user', '0:0', '--entrypoint', 'sh', '-v', "${pgVerifyVol}:/pgbackup",
+            "oscar:$ver", '-eu', '-c',
+            'tar -C /pgbackup --no-same-owner -xf - && chown -R 999:999 /pgbackup'
+        )
+        if ($pgStageRes.ExitCode -ne 0) { Fail 'Failed staging postgres.tar for verification.' }
+        & docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --cap-drop ALL --cap-add DAC_READ_SEARCH `
+            --security-opt no-new-privileges --user 999:999 --entrypoint pg_verifybackup `
+            --volume "${pgVerifyVol}:/pgbackup:ro" `
+            "oscar-postgis:$ver" --quiet /pgbackup
+        if ($LASTEXITCODE -ne 0) { Fail 'pg_verifybackup check failed.' }
+    } finally {
+        & docker volume rm -f $pgVerifyVol 2>$null | Out-Null
+    }
+}
+
 function Invoke-Verify([string[]]$Tokens) {
     Assert-Administrator
     $fromPath = ''
@@ -1516,8 +2230,8 @@ function Invoke-Verify([string[]]$Tokens) {
     $i = 0
     while ($i -lt $Tokens.Count) {
         switch -Regex ($Tokens[$i]) {
-            '^(-From|--from)$'            { $fromPath = $Tokens[$i + 1]; $i += 2; continue }
-            '^(-BackupKey|--backup-key)$' { $keyPath = $Tokens[$i + 1]; $i += 2; continue }
+            '^(-From|--from)$'            { $fromPath = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
+            '^(-BackupKey|--backup-key)$' { $keyPath = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
             '^(-Deep|--deep)$'            { $deep = $true; $i += 1; continue }
             default { Fail "Unknown verify option: $($Tokens[$i])" }
         }
@@ -1550,84 +2264,7 @@ function Invoke-Verify([string[]]$Tokens) {
     }
 
     $snapDir = Join-Path $backupRoot "snapshots\$snapId"
-    $sumsPath = Join-Path $snapDir 'SHA256SUMS'
-    $sumsHmacPath = Join-Path $snapDir 'SHA256SUMS.hmac'
-    if (-not (Test-Path -LiteralPath $sumsPath) -or -not (Test-Path -LiteralPath $sumsHmacPath)) {
-        Fail "Missing SHA256SUMS or SHA256SUMS.hmac in $snapDir"
-    }
-    $expectedSumsMac = ([System.IO.File]::ReadAllText($sumsHmacPath)).Trim()
-    $actualSumsMac = Get-HmacBase64 ([System.IO.File]::ReadAllBytes($sumsPath)) $keyFull
-    if ($actualSumsMac -cne $expectedSumsMac) {
-        Fail "Snapshot $snapId SHA256SUMS.hmac authentication failed."
-    }
-    foreach ($line in [System.IO.File]::ReadAllLines($sumsPath)) {
-        if ($line -match '^([0-9a-f]{64})  \./(.+)$') {
-            $targetFile = Join-Path $snapDir ($Matches[2] -replace '/','\')
-            if (-not (Test-Path -LiteralPath $targetFile)) { Fail "Missing snapshot file: $targetFile" }
-            if ((Get-FileSha256Lower $targetFile) -cne $Matches[1]) { Fail "SHA-256 mismatch: $targetFile" }
-        }
-    }
-    foreach ($line in [System.IO.File]::ReadAllLines((Join-Path $snapDir 'pack-index.txt'))) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        if ($line -match '^([0-9a-f]{64})  (.+)$') {
-            $fullPack = Join-Path $backupRoot ($Matches[2] -replace '/','\')
-            if (-not (Test-Path -LiteralPath $fullPack)) { Fail "Referenced pack is missing: $fullPack" }
-            if ($deep) {
-                if ((Get-FileSha256Lower $fullPack) -cne $Matches[1]) { Fail "Deep SHA-256 mismatch in pack: $fullPack" }
-            } elseif (Test-Path -LiteralPath "$fullPack.sha256") {
-                $recSha = ([System.IO.File]::ReadAllText("$fullPack.sha256").Split(' ')[0]).Trim()
-                if ($recSha -cne $Matches[1]) { Fail "Pack sidecar SHA-256 mismatch: $fullPack" }
-            }
-        }
-    }
-
-    # 2. Verify secret archive decryptability & pg_verifybackup via stdin streaming (ZERO 9p bind mounts!)
-    $ver = Get-OscarVersion
-    $encFile = Join-Path $snapDir 'deployment-secrets.tar.gz.enc'
-    $verifySecStage = Join-Path $env:TEMP "oscar-usb-vsec-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
-    New-Item -ItemType Directory -Path $verifySecStage -Force | Out-Null
-    try {
-        Copy-Item -LiteralPath $keyFull -Destination (Join-Path $verifySecStage 'backup-key.txt') -Force
-        Copy-Item -LiteralPath $encFile -Destination (Join-Path $verifySecStage 'secrets.enc') -Force
-        $vSecRc = Invoke-ProcessPipeline @($TarExe, 'docker') @(
-            @('-C', (Format-TarDirectoryArg $verifySecStage), '-cf', '-', '.'),
-            @(
-                'run', '--rm',
-                '--label', 'com.docker.compose.project=oscar-usb-backup',
-                '--label', 'com.docker.compose.service=usb-backup-engine',
-                '-i', '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges',
-                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m',
-                '--user', '0:0', '--entrypoint', 'sh', "oscar:$ver", '-eu', '-c',
-                'mkdir -p /tmp/in /tmp/s && tar -C /tmp/in -xf - && openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/tmp/in/backup-key.txt -in /tmp/in/secrets.enc | tar -C /tmp/s -xzf - && test -f /tmp/s/.env && test -f /tmp/s/tls/server.crt && test -f /tmp/s/tls/server.key'
-            )
-        )
-        if ($vSecRc -ne 0) { Fail 'Decrypted secret archive check failed.' }
-    } finally {
-        Remove-Item -LiteralPath $verifySecStage -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    $pgTar = Resolve-SnapshotPostgresTarPath $backupRoot $snapId
-    $pgVerifyVol = "oscar_usb_pgverify_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
-    try {
-        & docker volume create $pgVerifyVol | Out-Null
-        $pgStageRes = Invoke-FileToProcess $pgTar 'docker' @(
-            'run', '--rm',
-            '--label', 'com.docker.compose.project=oscar-usb-backup',
-            '--label', 'com.docker.compose.service=usb-backup-engine',
-            '-i', '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges',
-            '--user', '0:0', '--entrypoint', 'sh', '-v', "${pgVerifyVol}:/pgbackup",
-            "oscar:$ver", '-eu', '-c',
-            'tar -C /pgbackup --no-same-owner -xf - && chown -R 999:999 /pgbackup'
-        )
-        if ($pgStageRes.ExitCode -ne 0) { Fail 'Failed staging postgres.tar for verification.' }
-        & docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --cap-drop ALL --cap-add DAC_READ_SEARCH `
-            --security-opt no-new-privileges --user 999:999 --entrypoint pg_verifybackup `
-            --volume "${pgVerifyVol}:/pgbackup:ro" `
-            "oscar-postgis:$ver" --quiet /pgbackup
-        if ($LASTEXITCODE -ne 0) { Fail 'pg_verifybackup check failed.' }
-    } finally {
-        & docker volume rm -f $pgVerifyVol 2>$null | Out-Null
-    }
+    Test-UsbSnapshotPayload -BackupRoot $backupRoot -SnapId $snapId -SnapDir $snapDir -KeyFull $keyFull -Deep:$deep
     Write-Host "VERIFIED OK: USB incremental backup snapshot $snapId (HMAC, SHA-256 manifests, packs, secrets, and pg_verifybackup all valid)." -ForegroundColor Green
 }
 
@@ -1640,10 +2277,10 @@ function Invoke-Restore([string[]]$Tokens) {
     $i = 0
     while ($i -lt $Tokens.Count) {
         switch -Regex ($Tokens[$i]) {
-            '^(-From|--from)$'              { $fromPath = $Tokens[$i + 1]; $i += 2; continue }
-            '^(-BackupKey|--backup-key)$'   { $keyPath = $Tokens[$i + 1]; $i += 2; continue }
-            '^(-ArchiveDir|--archive-dir)$' { $archiveDir = $Tokens[$i + 1]; $i += 2; continue }
-            '^(-Confirm|--confirm)$'        { $confirm = $Tokens[$i + 1]; $i += 2; continue }
+            '^(-From|--from)$'              { $fromPath = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
+            '^(-BackupKey|--backup-key)$'   { $keyPath = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
+            '^(-ArchiveDir|--archive-dir)$' { $archiveDir = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
+            '^(-Confirm|--confirm)$'        { $confirm = Get-RequiredOptionValue $Tokens $i; $i += 2; continue }
             default { Fail "Unknown restore option: $($Tokens[$i])" }
         }
     }
@@ -1657,35 +2294,68 @@ function Invoke-Restore([string[]]$Tokens) {
     $backupRoot = Join-Path $fromFull 'OSCAR-Backup'
     if ([string]::IsNullOrWhiteSpace($keyPath)) { $keyPath = Join-Path $ScriptRoot 'secrets\backup-key.txt' }
     $keyFull = Assert-SafeOperatorPath $keyPath '-BackupKey'
+    if (-not (Test-Path -LiteralPath $keyFull -PathType Leaf)) { Fail "Backup key file not found: $keyFull" }
     if (-not [string]::IsNullOrWhiteSpace($archiveDir)) {
         $archiveDir = Assert-SafeOperatorPath $archiveDir '-ArchiveDir'
     }
 
-    $ver = Get-OscarVersion
-    $offlineTar = Join-Path $ScriptRoot 'offline-images.tar'
-    # Windows PowerShell 5.1 turns stderr from a failing native command into a terminating error under 'Stop'.
-    $prevInspect = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $imageInspectExit = 1
-    try {
-        & docker image inspect "oscar:$ver" *> $null
-        $imageInspectExit = $LASTEXITCODE
-    } catch {} finally { $ErrorActionPreference = $prevInspect }
-    if ($imageInspectExit -ne 0 -and (Test-Path -LiteralPath $offlineTar)) {
-        Write-Heading 'Loading offline container images on replacement host'
-        & docker load --input $offlineTar | Out-Null
+    # Acquire the unified deployment storage lock before touching host state or racing with oscar-storage.ps1.
+    # On cold-host restores where .env does not exist yet, lock using the carrier's deployment_id
+    # (falling back to 'uninitialized') and also lock restoredDepId once credentials are decrypted.
+    $initialLockDepId = ''
+    $hostEnvFile = Join-Path $ScriptRoot '.env'
+    if (Test-Path -LiteralPath $hostEnvFile -PathType Leaf) {
+        $initialLockDepId = Get-EnvFileValue $hostEnvFile 'OSCAR_DEPLOYMENT_ID' ''
+    }
+    $carrierMarker = Join-Path $backupRoot '.oscar-usb-backup-root'
+    if ([string]::IsNullOrWhiteSpace($initialLockDepId) -and (Test-Path -LiteralPath $carrierMarker -PathType Leaf)) {
+        $initialLockDepId = Get-EnvFileValue $carrierMarker 'deployment_id' ''
+    }
+    if (-not (Test-ValidLockDeploymentId $initialLockDepId)) {
+        $initialLockDepId = 'uninitialized'
     }
 
-    Write-Heading 'Step 1/5 - Deep-verifying USB backup cryptographic HMAC, packs & PostgreSQL base backup'
-    Invoke-Verify @('-From', $fromFull, '-BackupKey', $keyFull, '-Deep')
-    $snapId = Get-EnvFileValue (Join-Path $backupRoot 'LATEST') 'snapshot_id' ''
-    $snapDir = Join-Path $backupRoot "snapshots\$snapId"
-
-    $credsStage = Join-Path $env:TEMP "oscar-usb-creds-$([Guid]::NewGuid().ToString('N'))"
-    $credsIn = Join-Path $env:TEMP "oscar-usb-credin-$([Guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Path $credsStage, $credsIn -Force | Out-Null
-    Protect-OscarSecretPath -Path $credsStage -DockerUsersAccess 'None'
-    Protect-OscarSecretPath -Path $credsIn -DockerUsersAccess 'None'
+    $lockStream = Acquire-StorageLock -DeploymentId $initialLockDepId
+    $restoredLockStream = $null
+    $credsStage = $null
+    $credsIn = $null
     try {
+        $ver = Get-OscarVersion
+        $offlineTar = Join-Path $ScriptRoot 'offline-images.tar'
+        # Windows PowerShell 5.1 turns stderr from a failing native command into a terminating error under 'Stop'.
+        $prevInspect = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        $imageInspectExit = 1
+        try {
+            & docker image inspect "oscar:$ver" *> $null
+            $imageInspectExit = $LASTEXITCODE
+        } catch {} finally { $ErrorActionPreference = $prevInspect }
+        if ($imageInspectExit -ne 0 -and (Test-Path -LiteralPath $offlineTar)) {
+            Write-Heading 'Loading offline container images on replacement host'
+            & docker load --input $offlineTar | Out-Null
+            if ($LASTEXITCODE -ne 0) { Fail "Failed loading offline container images from $offlineTar (exit $LASTEXITCODE)." }
+        }
+        foreach ($reqImg in @("oscar:$ver", "oscar-postgis:$ver")) {
+            $prevReq = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            $reqRc = 1
+            try {
+                & docker image inspect $reqImg *> $null
+                $reqRc = $LASTEXITCODE
+            } catch {} finally { $ErrorActionPreference = $prevReq }
+            if ($reqRc -ne 0) { Fail "Required image $reqImg is not loaded. Run .\oscar.bat prepare-host -Offline or build/load images first." }
+        }
+
+        Write-Heading 'Step 1/5 - Deep-verifying USB backup cryptographic HMAC, packs & PostgreSQL base backup'
+        Invoke-Verify @('-From', $fromFull, '-BackupKey', $keyFull, '-Deep')
+        $snapId = Get-EnvFileValue (Join-Path $backupRoot 'LATEST') 'snapshot_id' ''
+        if ($snapId -notmatch '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$') { Fail "Invalid snapshot_id in LATEST: $snapId" }
+        $snapDir = Join-Path $backupRoot "snapshots\$snapId"
+
+        $credsStage = Join-Path $env:TEMP "oscar-usb-creds-$([Guid]::NewGuid().ToString('N'))"
+        $credsIn = Join-Path $env:TEMP "oscar-usb-credin-$([Guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $credsStage, $credsIn -Force | Out-Null
+        Protect-OscarSecretPath -Path $credsStage -DockerUsersAccess 'None'
+        Protect-OscarSecretPath -Path $credsIn -DockerUsersAccess 'None'
+
         $encFile = Join-Path $snapDir 'deployment-secrets.tar.gz.enc'
         Copy-Item -LiteralPath $keyFull -Destination (Join-Path $credsIn 'backup-key.txt') -Force
         Copy-Item -LiteralPath $encFile -Destination (Join-Path $credsIn 'secrets.enc') -Force
@@ -1698,7 +2368,7 @@ function Invoke-Restore([string[]]$Tokens) {
                 '-i', '--network', 'none', '--read-only', '--security-opt', 'no-new-privileges',
                 '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m',
                 '--user', '0:0', '--entrypoint', 'sh', "oscar:$ver", '-eu', '-c',
-                'mkdir -p /tmp/in /tmp/s && tar -C /tmp/in -xf - && openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/tmp/in/backup-key.txt -in /tmp/in/secrets.enc | tar -C /tmp/s --no-same-owner -xzf - && tar -C /tmp/s -cf - .'
+                'mkdir -p /tmp/in /tmp/s && tar -C /tmp/in -xf - && openssl enc -d -aes-256-cbc -pbkdf2 -pass file:/tmp/in/backup-key.txt -in /tmp/in/secrets.enc | tar -C /tmp/s --no-same-owner -xzf - && find /tmp/s -mindepth 1 -maxdepth 1 -printf "%f\n" | LC_ALL=C sort | tar -C /tmp/s -cf - -T -'
             ),
             @('-C', (Format-TarDirectoryArg $credsStage), '-xf', '-')
         )
@@ -1706,9 +2376,37 @@ function Invoke-Restore([string[]]$Tokens) {
 
         $restoredDepId = Get-EnvFileValue (Join-Path $credsStage '.env') 'OSCAR_DEPLOYMENT_ID' ''
         if ([string]::IsNullOrWhiteSpace($restoredDepId)) { Fail 'Restored .env is missing OSCAR_DEPLOYMENT_ID.' }
+        if ((Test-ValidLockDeploymentId $restoredDepId) -and ($restoredDepId -cne $initialLockDepId)) {
+            $restoredLockStream = Acquire-StorageLock -DeploymentId $restoredDepId
+        }
 
-        if (Test-Path -LiteralPath (Join-Path $ScriptRoot '.env')) {
-            try { Invoke-Compose @('stop', 'gateway', 'oscar', 'postgres') } catch {}
+        # Stop running services best-effort and preserve pre-existing credentials before overwriting them
+        if (Test-Path -LiteralPath $hostEnvFile -PathType Leaf) {
+            Invoke-Compose @('stop', 'gateway', 'oscar', 'postgres') -AllowFailure
+        }
+        $hasExistingCreds = (Test-Path -LiteralPath $hostEnvFile -PathType Leaf) `
+            -or (Test-Path -LiteralPath (Join-Path $ScriptRoot 'secrets') -PathType Container) `
+            -or (Test-Path -LiteralPath (Join-Path $ScriptRoot 'tls') -PathType Container)
+        if ($hasExistingCreds) {
+            $safetyDir = Join-Path $ScriptRoot "pre-restore-usb-$snapId"
+            if (Test-Path -LiteralPath $safetyDir) {
+                $safetyStamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+                $safetyDir = Join-Path $ScriptRoot "pre-restore-usb-$snapId-$safetyStamp"
+            }
+            New-Item -ItemType Directory -Path $safetyDir -Force | Out-Null
+            Protect-OscarSecretPath -Path $safetyDir -DockerUsersAccess 'None'
+            if (Test-Path -LiteralPath $hostEnvFile -PathType Leaf) {
+                Copy-Item -LiteralPath $hostEnvFile -Destination (Join-Path $safetyDir '.env') -Force
+                Protect-OscarSecretPath -Path (Join-Path $safetyDir '.env') -DockerUsersAccess 'None'
+            }
+            foreach ($secSub in @('secrets', 'tls')) {
+                $srcSub = Join-Path $ScriptRoot $secSub
+                if (Test-Path -LiteralPath $srcSub -PathType Container) {
+                    $dstSub = Join-Path $safetyDir $secSub
+                    Copy-Item -LiteralPath $srcSub -Destination $dstSub -Recurse -Force
+                    Protect-OscarSecretPath -Path $dstSub -DockerUsersAccess 'None'
+                }
+            }
         }
 
         Write-Heading 'Step 2/5 - Installing restored credentials, storage roots & deployment-labeled volumes'
@@ -1738,6 +2436,7 @@ function Invoke-Restore([string[]]$Tokens) {
             $prevVolRm = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
             try { & docker volume rm -f $vol *> $null } catch {} finally { $ErrorActionPreference = $prevVolRm }
             & docker volume create --label "com.botts.oscar.deployment-id=$restoredDepId" $vol | Out-Null
+            if ($LASTEXITCODE -ne 0) { Fail "Failed creating Docker volume $vol (exit $LASTEXITCODE)." }
         }
         if (-not (Test-Path -LiteralPath $targetArchive)) {
             New-Item -ItemType Directory -Path $targetArchive -Force | Out-Null
@@ -1791,6 +2490,10 @@ function Invoke-Restore([string[]]$Tokens) {
         }
 
         Write-Heading 'Step 3/5 - Extracting cold Parquet archive packs & OSCAR application state'
+        $targetArchiveObsDir = Join-Path $targetArchive 'datasets\observations'
+        if (-not (Test-Path -LiteralPath $targetArchiveObsDir)) {
+            New-Item -ItemType Directory -Path $targetArchiveObsDir -Force | Out-Null
+        }
         $targetArchiveArg = Format-TarDirectoryArg $targetArchive
         foreach ($line in [System.IO.File]::ReadAllLines((Join-Path $snapDir 'pack-index.txt'))) {
             if ($line -match '^[0-9a-f]{64}  (packs/archive/.+\.tar)$') {
@@ -1806,6 +2509,7 @@ function Invoke-Restore([string[]]$Tokens) {
         }
 
         & docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --user 0:0 -v 'oscar_oscar_state:/state' --entrypoint sh "oscar:$ver" -eu -c 'find /state -mindepth 1 -maxdepth 1 ! -name archive -exec rm -rf -- {} +'
+        if ($LASTEXITCODE -ne 0) { Fail "Failed clearing target OSCAR state volume (exit $LASTEXITCODE)." }
         $mutTar = Join-Path $snapDir 'mutable-state.tar'
         $mutRes = Invoke-FileToProcess $mutTar 'docker' @(
             'run', '--rm',
@@ -1834,6 +2538,7 @@ function Invoke-Restore([string[]]$Tokens) {
         $liveImmGz = Join-Path $snapDir 'live-immutable-paths.txt.gz'
         $restoreScratchVol = "oscar_usb_rscratch_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
         & docker volume create $restoreScratchVol | Out-Null
+        if ($LASTEXITCODE -ne 0) { Fail "Failed creating temporary restore scratch volume $restoreScratchVol (exit $LASTEXITCODE)." }
         try {
             $finalizeStateScript = @'
 export TMPDIR=/scratch
@@ -1885,14 +2590,17 @@ if [ -f /state/config.json ]; then chmod 0600 /state/config.json; fi
             '--entrypoint', 'sh', "oscar:$ver", '-eu', '-c', $pgExtractCmd
         )
         if ($pgExtRes.ExitCode -ne 0) { Fail 'Failed extracting PostgreSQL base backup.' }
-        & docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --cap-drop ALL --security-opt no-new-privileges `
+        $srcTlOut = @(& docker run --rm --label com.docker.compose.project=oscar-usb-backup --label com.docker.compose.service=usb-backup-engine --network none --read-only --cap-drop ALL --security-opt no-new-privileges `
             --user 999:999 --entrypoint /usr/local/bin/oscar-prepare-restore `
             --volume 'oscar_postgres_data:/var/lib/postgresql' `
-            "oscar-postgis:$ver" "/var/lib/postgresql/$pgMajor/docker" | Out-Null
+            "oscar-postgis:$ver" "/var/lib/postgresql/$pgMajor/docker")
         if ($LASTEXITCODE -ne 0) { Fail 'Failed preparing PostgreSQL restore directory.' }
+        $srcTl = (($srcTlOut -join '') -replace '\s+', '')
+        if ($srcTl -notmatch '^[1-9][0-9]*$') { Fail "Invalid source PostgreSQL timeline: $srcTl" }
 
         Invoke-Compose @('up', '--detach', '--no-deps', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '300', 'postgres')
         $pgCid = ([string](& docker compose --project-name oscar --project-directory $ScriptRoot --env-file (Join-Path $ScriptRoot '.env') --file (Join-Path $ScriptRoot 'compose.yaml') ps --quiet postgres)).Trim()
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pgCid)) { Fail 'Could not resolve running PostgreSQL container ID after restore startup.' }
         $pgPassFile = Join-Path $ScriptRoot 'secrets\postgres-bootstrap-password.txt'
         $resetRecoveryCmd = @'
 IFS= read -r PGPASSWORD || true
@@ -1918,8 +2626,10 @@ psql -h 127.0.0.1 -p 5432 -U oscar_bootstrap -d gis -q -c 'CHECKPOINT; SELECT pg
         Invoke-Compose @('up', '--detach', '--no-deps', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '300', 'oscar', 'gateway')
         Write-Host "`nRESTORE COMPLETE: Snapshot $snapId is now live." -ForegroundColor Green
     } finally {
-        Remove-Item -LiteralPath $credsStage -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $credsIn -Recurse -Force -ErrorAction SilentlyContinue
+        if ($credsStage) { Remove-Item -LiteralPath $credsStage -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($credsIn) { Remove-Item -LiteralPath $credsIn -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($null -ne $restoredLockStream) { $restoredLockStream.Dispose() }
+        if ($null -ne $lockStream) { $lockStream.Dispose() }
     }
 }
 

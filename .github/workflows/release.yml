@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_VERSION: '4.0.4'
+  RELEASE_VERSION: '4.1.2'
   RELEASE_CODENAME: 'Beignet'
   JAVA_VERSION: '25'
   NODE_VERSION: '22'
@@ -190,6 +190,10 @@ jobs:
       - name: Gate release scripts on Windows PowerShell 5.1
         shell: powershell
         run: .\tools\test-storage-powershell.ps1
+
+      - name: Gate USB backup and restore scripts on Windows PowerShell 5.1
+        shell: powershell
+        run: .\tools\test-usb-backup-powershell.ps1
 
   postgres-restore-timeline:
     name: PostgreSQL restore timeline and WAL proof
@@ -454,6 +458,8 @@ jobs:
             oscar-update.ps1 \
             oscar-ups.sh \
             oscar-ups.ps1 \
+            oscar-host-health.sh \
+            oscar-host-health.ps1 \
             oscar-storage.sh \
             oscar-storage.ps1 \
             oscar-usb-backup.sh \
@@ -592,6 +598,8 @@ jobs:
               oscar-update.sh
               oscar-ups.ps1
               oscar-ups.sh
+              oscar-host-health.ps1
+              oscar-host-health.sh
               oscar-setup.ps1
               oscar-setup.sh
               oscar-storage.ps1
@@ -701,6 +709,8 @@ jobs:
                 oscar-update.sh \
                 oscar-ups.ps1 \
                 oscar-ups.sh \
+                oscar-host-health.ps1 \
+                oscar-host-health.sh \
                 oscar-setup.ps1 \
                 oscar-setup.sh \
                 oscar-storage.ps1 \
@@ -711,6 +721,7 @@ jobs:
                 oscar.bat \
                 oscar.sh \
                 postgis \
+                tools \
                 ubuntu \
                 validate-storage-archive.sh \
                 verify-bundle.ps1 \
@@ -728,7 +739,7 @@ jobs:
             for expected in "${required_files[@]}"; do
               [ -s "$package_root/$expected" ] || fail "Offline $profile bundle has a missing or empty core file: $expected"
             done
-            for expected_directory in docker documentation postgis ubuntu; do
+            for expected_directory in docker documentation postgis tools ubuntu; do
               [ -d "$package_root/$expected_directory" ] || fail "Offline $profile bundle is missing directory: $expected_directory"
             done
             [ ! -e "$package_root/osh-node-oscar" ] || fail "Offline $profile bundle unexpectedly retained osh-node-oscar"
