@@ -1060,3 +1060,62 @@ cd /opt/oscar/oscar-4.0.4-mjd948.1 && bash oscar.sh start
 ```
 Then point the usb-backup agent/status and sandbox agent units back at the 4.0.4-mjd948.1 dir, disable
 `oscar-host-health.timer` (4.0.4 has no host-health agent), and run `systemctl daemon-reload`.
+
+## Update to 4.2.0 (ORNL merge, nightly job): live deployment (2026-12-06)
+The live build before this was `/opt/oscar/oscar-4.1.2-mjd948.1` (tag `v4.1.2-mjd948.1`); `main` already
+contained it in every repo. ORNL 4.2.0 (Ramen) upgrades 4.0.0–4.1.3 in place with zero PostgreSQL migrations; this
+brings in 4.1.3 and 4.2.0 together: Operator Assessment & Multi-Port Oversight (monthly operator rollups,
+`OPERATOR_ASSESSMENT` report, bulk-adjudication guardrails: written justification at >= 5 alarms, explicit
+confirmation for neutron), multi-year Operational Analytics from hourly rollups (`/national-view?tab=analytics`,
+dashboard widget, report), post-maintenance before/after verification, cross-site equipment/firmware
+benchmarking, a zero-SSH host-admin bridge (`oscar-host-admin-agent.timer`, installed by `upgrade`, with
+`/health?tab=infrastructure`) and a visual 20-rule diagnostics editor; the global alarm banner now moves from
+"Watch Live" to Event Details once the occupancy completes.
+
+- **Pins:** parent `nightly/v4.2.0` (merge of `v4.2.0`; only the submodule pointers conflicted), osh-core
+  `da4f1881e` (unchanged: ORNL kept `e982a452b`), modules `03a976b3` (merge of ORNL `acf30d27`, clean),
+  viewer `6a61fbd` (merge of ORNL `a6cb5ab`, one conflict), osh-addons `511159f1`, video-guides `83aa2ac6`.
+  None of our changes shrank against ORNL after the merge (no silent loss).
+- **Conflict resolved:** viewer `useGlobalAlarmStreamMonitor.tsx`. ORNL now follows occupancies on every lane
+  to attach the finished event to the alarm banner (and sound); ours kept a phone lane's occupancy from sounding
+  the alarm a second time. Took ORNL's version and re-applied ours as one gate: on a phone lane the occupancy
+  still attaches the event, but skips `setAlarmTrigger`. Covered by `MobileDetectorSystem.cy.tsx`.
+- **Release:** `oscar-4.2.0-mjd948.1.zip`, SHA-256 `a819f05873c33772…`.
+- **Checks before the build:** viewer tsc, locales, 481/481 component tests, build; phone contract check OK;
+  release metadata + 2 node tests; gradle modules/osh-core 846 (18 skipped) with 1 root-only failure, new in
+  4.2.0 (`HostAdminBridgeAndServletTest > rejectsOversizedFilesSymlinkedRequestAndCleansUpSecretsOnWriteFailure`,
+  read-only control dir); PostGIS 166 with the 7 root-only failures plus the 2 knock-ons, which pass alone. All
+  10 fail identically on a clean ORNL v4.2.0 checkout. PostGIS tiered 107/107.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.1.2-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video, Patrol 1 moving) | |
+| stop, snapshot, `oscar.sh upgrade` | healthy on 4.2.0 | 6 s + 0 s (96 MB) + 82 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass (routes 29/29) | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded | |
+| rollback: stop, restore, start 4.1.2-mjd948.1 | healthy, new occupancies, 0 ERROR | 6 s + 0 s + 54 s |
+
+**Live:** `/opt/oscar/oscar-4.2.0-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/
+`secrets/`/`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled,
+`OSCAR_GUI_UPDATE=disabled` kept). New version, so no re-tagging. Images pre-built beside live. `config.json`
+saved to `/opt/oscar/snapshots/config.json.pre-v4.2.0-mjd948.1`.
+Outage 08:29:02–08:32:00 UTC (178 s): `oscar.sh stop` 6 s, snapshot `/opt/oscar/snapshots/pre-v4.2.0-mjd948.1`
+5 s (550 MB), `oscar.sh upgrade` 167 s. The upgrade re-pointed the sandbox, usb-backup and host-health units
+itself and added `oscar-host-admin-agent.{service,timer}`.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before
+(4 portal lanes online with video; Patrol 1 offline before and after, its site simulator is down);
+`check-event-log-paging`, `check-gateway-routes` 29/29 and `archive verify` pass; 0 "mutable and immutable"; a
+new occupancy recorded at 08:30 UTC. The only ERROR lines are Patrol 1's RPM retrying its offline site simulator
+(plus its WebID subscription failing once for the same reason).
+
+**Rollback** (only together with the snapshot; anything recorded on 4.2.0 since 08:32 is lost):
+```bash
+cd /opt/oscar/oscar-4.2.0-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.2.0-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.1.2-mjd948.1 && bash oscar.sh start
+```
+Then point the usb-backup agent/status, sandbox agent and host-health units back at the 4.1.2-mjd948.1 dir,
+disable `oscar-host-admin-agent.timer` (4.1.2 has no host-admin agent), and run `systemctl daemon-reload`.
