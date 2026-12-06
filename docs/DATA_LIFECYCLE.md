@@ -1,4 +1,4 @@
-# OSCAR 4.1.2 data lifecycle and retention policy
+# OSCAR 4.2.0 data lifecycle and retention policy
 
 This document defines when OSCAR data changes form, when it may be removed, and which safety gates
 apply. It complements the [storage architecture](STORAGE_ARCHITECTURE.md) and the operational
@@ -26,7 +26,7 @@ deployment hosts. macOS deployment and storage operations fail closed; it is not
 | Daily files, reports, adjudication, sitemap | Remain in application state | Site policy and explicit administration | No by storage-pressure cleanup |
 | Cold archive generation | Primary cold tier; `ACTIVE` during verified stage retirement, then `SEALED` after the complete stage child is gone | Explicit dry-run plan selecting only `SEALED` generations, review, unexpired one-time token, no hold, object hash recheck | No; an administrator must run `archive purge` |
 | Docker logs | JSON log rotation | Docker rotation settings | Yes, size-based rotation |
-| Coordinated recovery snapshot | Disabled by default; manual `single` mode commits one schema-v2 snapshot through authenticated `CURRENT` | Full HMAC/checksum/tar/`pg_verifybackup` verification and journal confirmation before pointer replacement | A prior non-current snapshot is cleaned only after the new pointer commits and the candidate independently passes full schema-v2 acceptance; all other candidates are preserved |
+| Coordinated recovery snapshot | Disabled by default; manual `single` mode commits one schema-v2 snapshot through authenticated `CURRENT` | Full HMAC/checksum/tar/`pg_verifybackup` verification and journal confirmation before pointer replacement | A stale same-release non-current snapshot is cleaned only after the new pointer commits and the candidate independently passes full schema-v2 acceptance; authenticated prior-release snapshots and all other candidates are preserved with warnings |
 
 Defaults are starting points, not universal retention policy. The site owner must set periods that
 meet regulatory, evidentiary, privacy, legal-hold, and capacity requirements.

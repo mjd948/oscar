@@ -17,6 +17,7 @@ $remoteAccessScript = Join-Path $repoRoot 'dist\release\oscar-remote-access.ps1'
 $rpmProxyScript = Join-Path $repoRoot 'dist\release\oscar-rpm-proxy.ps1'
 $upsScript = Join-Path $repoRoot 'dist\release\oscar-ups.ps1'
 $hostHealthScript = Join-Path $repoRoot 'dist\release\oscar-host-health.ps1'
+$hostAdminScript = Join-Path $repoRoot 'dist\release\oscar-host-admin.ps1'
 $setupScript = Join-Path $repoRoot 'dist\release\oscar-setup.ps1'
 $hostPrepScript = Join-Path $repoRoot 'dist\release\configure-windows-host.ps1'
 $verifyScript = Join-Path $repoRoot 'dist\release\verify-bundle.ps1'
@@ -25,7 +26,7 @@ $offlineBuilderScript = Join-Path $repoRoot 'tools\offline\build-offline-bundle.
 $composeFile = Join-Path $repoRoot 'dist\release\compose.yaml'
 $oscarDockerfile = Join-Path $repoRoot 'dist\release\docker\oscar\Dockerfile'
 $oscarEntrypoint = Join-Path $repoRoot 'dist\release\docker\oscar\entrypoint.sh'
-$releasePowerShellScripts = @($storageScript, $usbBackupScript, $sandboxScript, $updateScript, $remoteAccessScript, $rpmProxyScript, $upsScript, $hostHealthScript, $setupScript, $hostPrepScript, $verifyScript, $autoinstallUsbScript, $offlineBuilderScript)
+$releasePowerShellScripts = @($storageScript, $usbBackupScript, $sandboxScript, $updateScript, $remoteAccessScript, $rpmProxyScript, $upsScript, $hostHealthScript, $hostAdminScript, $setupScript, $hostPrepScript, $verifyScript, $autoinstallUsbScript, $offlineBuilderScript)
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('oscar-storage-ps5-' + [Guid]::NewGuid().ToString('N'))
 $createdDockerGroup = $false
 
@@ -289,6 +290,10 @@ try {
 
     $dockerfile = [IO.File]::ReadAllText($oscarDockerfile)
     Assert-True ($dockerfile.Contains('/var/lib/oscar /run/oscar-native')) 'The OSCAR image is missing its private native-tmpfs mount point.'
+    Assert-True ($dockerfile -match 'apt-get install --yes --no-install-recommends [^\r\n]*\bpigz\b') `
+        'The OSCAR image Dockerfile must install pigz for parallel backup compression and decompression.'
+    Assert-True ($dockerfile -notmatch 'apt-get purge [^\r\n]*\bpigz\b') `
+        'The OSCAR image Dockerfile must retain pigz after purging compiler packages.'
     $entrypoint = [IO.File]::ReadAllText($oscarEntrypoint)
     Assert-True ($entrypoint.Contains('READY_FILE=/tmp/oscar-ready')) 'The OSCAR entrypoint is missing the application-readiness path.'
     Assert-True ($entrypoint.Contains('rm -f -- "${READY_FILE}" "${READY_FILE}.tmp"')) `
@@ -361,11 +366,22 @@ try {
     $storageSource = [IO.File]::ReadAllText($storageScript)
     $setupSource = [IO.File]::ReadAllText($setupScript)
     foreach ($restoreCommand in @(
-        'tar --no-same-owner --no-overwrite-dir --strip-components=1 -C /state -xzf /restore-state.tar.gz',
-        'tar --no-same-owner --no-overwrite-dir --strip-components=1 -C /archive -xzf /restore-archive.tar.gz')) {
+        'tar --no-same-owner --no-overwrite-dir --strip-components=1 -C /state -I "$gz_dec" -xf /restore-state.tar.gz',
+        'tar --no-same-owner --no-overwrite-dir --strip-components=1 -C /archive -I "$gz_dec" -xf /restore-archive.tar.gz')) {
         Assert-True (([Text.RegularExpressions.Regex]::Matches(
             $storageSource, [Text.RegularExpressions.Regex]::Escape($restoreCommand))).Count -eq 1) `
-            "Restore extraction can overwrite mounted-root metadata: $restoreCommand"
+            "Restore extraction can overwrite mounted-root metadata or lacks pigz/gzip decompression parity: $restoreCommand"
+    }
+    foreach ($compressionToken in @(
+        'gz_comp="pigz -1 -p $procs"',
+        'gz_comp="pigz -0 -p $procs"',
+        '/state/files/videos/retained-media',
+        "gz_comp='gzip -1'",
+        'tar --hard-dereference --exclude=''./archive''',
+        'tar --hard-dereference --exclude=''./.oscar-storage-root''',
+        '-I "$gz_comp" -cf /output.tar.gz .')) {
+        Assert-True ($storageSource.Contains($compressionToken)) `
+            "Windows backup creation is missing parallel pigz/gzip compression token: $compressionToken"
     }
     Assert-True ($storageSource.Contains('for entry in lib web rules models documentation trusted_certificates config logback.xml; do') -and
         $storageSource.Contains("--exclude='./rules' --exclude='./models' --exclude='./documentation'")) `
@@ -1068,6 +1084,17 @@ SELECT 'single quote '' and $dollar';
             Assert-True ($extractorArgs.Contains($required)) "Daily journal extraction is missing its constrained root ownership bridge or Docker volume mount: $required"
         }
         $extractCommand = [string]$calls[2].InputText
+        Assert-True ($extractCommand.Contains('gz_dec="gzip -dc"') -and $extractCommand.Contains('gz_dec="pigz -dc"')) `
+            "Daily journal extraction does not select pigz -dc with gzip -dc fallback: $extractCommand"
+        $expectedScopedExtract = 'tar --no-same-owner -C /snapshot -I "$gz_dec" -xf /oscar-state.tar.gz --exclude=./files/videos --exclude=files/videos --exclude=./subsystem-health --exclude=subsystem-health --exclude=./extensions --exclude=extensions --exclude=./files/cargo-uff --exclude=files/cargo-uff'
+        Assert-True ($extractCommand.Contains($expectedScopedExtract)) `
+            "Daily journal extraction does not preserve the exact tar prefix and scoped exclusions: $extractCommand"
+        foreach ($excludedPath in @('./files/videos', 'files/videos', './subsystem-health', 'subsystem-health', './extensions', 'extensions', './files/cargo-uff', 'files/cargo-uff')) {
+            Assert-True ($extractCommand.Contains("--exclude=$excludedPath")) `
+                "Daily journal extraction is missing required exclusion --exclude=$excludedPath"
+        }
+        Assert-True ((-not $extractCommand.Contains('.dailyfile-journal')) -and (-not $extractCommand.Contains('dailyfiles'))) `
+            'Daily journal extraction must never exclude files/.dailyfile-journal or files/dailyfiles.'
         $extractIndex = $extractCommand.IndexOf('tar --no-same-owner', [StringComparison]::Ordinal)
         $directoryModeIndex = $extractCommand.IndexOf('find /snapshot -type d -exec chmod 0700', [StringComparison]::Ordinal)
         $fileModeIndex = $extractCommand.IndexOf('find /snapshot -type f -exec chmod 0600', [StringComparison]::Ordinal)
@@ -1080,6 +1107,77 @@ SELECT 'single quote '' and $dollar';
             'Daily journal Java confirmation does not remain an unprivileged read-only consumer over the isolated snapshot volume.'
         Assert-True ($volumeRemoveArgs -ceq "volume|rm|--force|${snapshotVolumeName}") `
             'Daily journal confirmation did not remove the temporary Docker snapshot volume in finally.'
+
+        # Exercise real tar.exe extraction on both ./-prefixed and bare state archives
+        # to prove the exact exclusion set skips heavy trees while preserving journal/dailyfiles.
+        $scopedTarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+        Assert-True (Test-Path -LiteralPath $scopedTarExe -PathType Leaf) 'Windows System32\tar.exe is required for scoped journal extraction verification.'
+        $scopedFixtureRoot = Join-Path $temporaryRoot 'journal-scoped-extract'
+        $scopedSrc = Join-Path $scopedFixtureRoot 'src'
+        foreach ($relDir in @(
+            'files\.dailyfile-journal\ledger\lane1',
+            'files\.dailyfile-journal\segments\lane1',
+            'files\dailyfiles',
+            'files\videos\retained-media\v1\events\ev0001',
+            'subsystem-health\2026-10',
+            'extensions\maps-storage',
+            'files\cargo-uff\2026-10')) {
+            New-Item -ItemType Directory -Path (Join-Path $scopedSrc $relDir) -Force | Out-Null
+        }
+        [IO.File]::WriteAllText((Join-Path $scopedSrc 'files\.dailyfile-journal\ledger\lane1\2026-10-18.json'), '{"state":"PUBLISHED"}' + "`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $scopedSrc 'files\.dailyfile-journal\segments\lane1\lane.id'), 'urn:osh:lane:1', (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $scopedSrc 'files\dailyfiles\lane1_2026-10-18.csv'), "row1`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $scopedSrc 'files\videos\retained-media\v1\events\ev0001\frame-01.jpg'), "jpeg`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $scopedSrc 'subsystem-health\2026-10\shard.ndjson'), "health`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $scopedSrc 'extensions\maps-storage\tile.png'), "ext`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $scopedSrc 'files\cargo-uff\2026-10\shard.ndjson.gz'), "uff`n", (New-Object Text.UTF8Encoding($false)))
+        $dotArchive = Join-Path $scopedFixtureRoot 'dot.tar.gz'
+        $nodotArchive = Join-Path $scopedFixtureRoot 'nodot.tar.gz'
+        & $scopedTarExe -C $scopedSrc -czf $dotArchive '.'
+        Assert-True ($LASTEXITCODE -eq 0) 'Failed creating ./-prefixed daily-journal tar.gz fixture.'
+        & $scopedTarExe -C $scopedSrc -czf $nodotArchive 'files' 'subsystem-health' 'extensions'
+        Assert-True ($LASTEXITCODE -eq 0) 'Failed creating bare daily-journal tar.gz fixture.'
+        foreach ($variant in @(@{ Name = 'dot'; Archive = $dotArchive }, @{ Name = 'nodot'; Archive = $nodotArchive })) {
+            $outDir = Join-Path $scopedFixtureRoot ("out-" + $variant.Name)
+            New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+            & $scopedTarExe --no-same-owner -C $outDir -xzf $variant.Archive `
+                '--exclude=./files/videos' '--exclude=files/videos' `
+                '--exclude=./subsystem-health' '--exclude=subsystem-health' `
+                '--exclude=./extensions' '--exclude=extensions' `
+                '--exclude=./files/cargo-uff' '--exclude=files/cargo-uff'
+            Assert-True ($LASTEXITCODE -eq 0) "Scoped daily-journal tar.exe extraction failed on $($variant.Name) fixture."
+            Assert-True (Test-Path -LiteralPath (Join-Path $outDir 'files\.dailyfile-journal\ledger\lane1\2026-10-18.json') -PathType Leaf) `
+                "Scoped daily-journal extraction ($($variant.Name)) dropped journal ledger."
+            Assert-True (Test-Path -LiteralPath (Join-Path $outDir 'files\.dailyfile-journal\segments\lane1\lane.id') -PathType Leaf) `
+                "Scoped daily-journal extraction ($($variant.Name)) dropped journal segment lane identity."
+            Assert-True (Test-Path -LiteralPath (Join-Path $outDir 'files\dailyfiles\lane1_2026-10-18.csv') -PathType Leaf) `
+                "Scoped daily-journal extraction ($($variant.Name)) dropped dailyfiles CSV."
+            foreach ($blocked in @('files\videos', 'subsystem-health', 'extensions', 'files\cargo-uff')) {
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $outDir $blocked))) `
+                    "Scoped daily-journal extraction ($($variant.Name)) unexpectedly extracted excluded path: $blocked"
+            }
+        }
+
+        # Verify validate-storage-archive.sh preserves single-pass pigz/gzip + FIFO + tee
+        # fan-out with fail-closed status checks and reader draining (no double pass).
+        $validatorSource = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\validate-storage-archive.sh'))
+        foreach ($requiredValidatorToken in @(
+            'mkfifo "$tar_fifo"',
+            'command -v pigz',
+            'pigz -dc "$archive"',
+            'gzip -dc "$archive"',
+            'tee "$tar_fifo"',
+            'tar -tf - >"$names"',
+            'tar -tvf -',
+            'cat >/dev/null 2>&1 || true',
+            '"$(cat "$gz_status")" = 0',
+            '"$(cat "$tf_status")" = 0',
+            '"$(cat "$tv_status")" = 0')) {
+            Assert-True ($validatorSource.Contains($requiredValidatorToken)) `
+                "validate-storage-archive.sh is missing single-pass token: $requiredValidatorToken"
+        }
+        Assert-True ((-not $validatorSource.Contains('tar -tzf')) -and (-not $validatorSource.Contains('tar -tvzf'))) `
+            'validate-storage-archive.sh must not decompress archives twice with tar -tzf / tar -tvzf.'
     }
     $statusStart = $storageSource.IndexOf('function Show-ArchiveStatus', [StringComparison]::Ordinal)
     $statusEnd = $storageSource.IndexOf('function Invoke-RetentionHold', $statusStart, [StringComparison]::Ordinal)
@@ -1142,20 +1240,21 @@ SELECT 'single quote '' and $dollar';
     $auditEnd = $storageSource.IndexOf('function Protect-PrivateDirectory', $auditStart, [StringComparison]::Ordinal)
     Assert-True ($auditStart -ge 0 -and $auditEnd -gt $auditStart) 'Could not isolate the Windows archive reconciliation implementation.'
     $auditSource = $storageSource.Substring($auditStart, $auditEnd - $auditStart)
-    foreach ($forbidden in @('Collections.Generic.HashSet', 'New-Object System.Collections.Generic.List[string]', 'Invoke-PsqlLines')) {
-        Assert-True (-not $auditSource.Contains($forbidden)) "Windows archive reconciliation materializes an unbounded catalog/candidate collection: $forbidden"
+    foreach ($forbidden in @('Collections.Generic.HashSet', 'New-Object System.Collections.Generic.List[string]', 'Invoke-PsqlLines', 'Get-Item ')) {
+        Assert-True (-not $auditSource.Contains($forbidden)) "Windows archive reconciliation materializes an unbounded catalog/candidate collection or uses per-entry Get-Item: $forbidden"
     }
     foreach ($required in @(
         'Write-RegisteredArchivePaths $catalogFirstRaw',
         'Write-RegisteredArchivePaths $catalogSecondRaw',
         'ConvertTo-ArchiveAuditSortedUniqueFile $candidateRaw $candidateSorted',
         'Compare-ArchiveAuditSortedFiles $candidateSorted $catalogMerged',
-        '[IO.Directory]::EnumerateFileSystemEntries')) {
+        '[OscarArchiveFsWalker]::WalkArchiveTree')) {
         Assert-True ($auditSource.Contains($required)) "Windows archive reconciliation is missing its bounded file-backed operation: $required"
     }
     Assert-True ($storageSource.Contains('$ArchiveAuditSortChunkLines = 4096') -and
-        $storageSource.Contains('$buffer.Count -ge $ChunkLineLimit')) `
-        'The Windows archive reconciliation sort does not enforce its fixed-size memory chunk.'
+        $storageSource.Contains('EnumerateFileSystemInfos()') -and
+        $storageSource.Contains('buffer.Count >= chunkLineLimit')) `
+        'The Windows archive reconciliation walker/sort does not enforce streaming enumeration and fixed-size memory chunks.'
 
     # Force five input records through three chunks, then exercise pairwise
     # merging and the streaming candidate-minus-catalog comparison.
@@ -2988,6 +3087,513 @@ exit 0
             Assert-True $nulRejected 'oscar-sandbox.ps1 ConvertTo-ShellStdin must reject NUL bytes.'
         } finally {
             Remove-Item Env:OSCAR_SANDBOX_TEST_MODE -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Verify cross-release single-backup CURRENT handover (e.g. 4.1.3 -> 4.2.0)
+    # under Windows PowerShell 5.1 with real SHA-256 and HMAC-SHA-256 verification.
+    & {
+        $crossRoot = Join-Path $temporaryRoot 'cross-release-handover'
+        $crossBackups = Join-Path $crossRoot 'backups'
+        New-Item -ItemType Directory -Path $crossBackups -Force | Out-Null
+        $crossKey = Join-Path $crossRoot 'backup-key.txt'
+        $utf8NoBomCross = New-Object Text.UTF8Encoding($false)
+        [IO.File]::WriteAllText($crossKey, "cross-release-ps5-backup-key-0123456789abcdef`n", $utf8NoBomCross)
+
+        $curVer = $RequiredReleaseVersion
+        $priorVer = if ($curVer -ceq '4.1.3') { '4.0.9' } else { '4.1.3' }
+        $priorId = '20261101T120000Z-1111aaaa'
+        $staleCurrentId = '20261201T120000Z-2222bbbb'
+        $newCurrentId = '20261205T120000Z-3333cccc'
+
+        function Get-TestHmacBase64([byte[]]$DataBytes, [string]$KeyPath) {
+            $keyBytes = [IO.File]::ReadAllBytes($KeyPath)
+            $hmac = [System.Security.Cryptography.HMACSHA256]::new($keyBytes)
+            try {
+                return [Convert]::ToBase64String($hmac.ComputeHash($DataBytes))
+            } finally {
+                $hmac.Dispose()
+            }
+        }
+
+        function New-SignedV2Snapshot(
+            [string]$RootBackupDir,
+            [string]$BackupIdValue,
+            [string]$EpochVersion,
+            [string]$InventoryVersion = '',
+            [int]$SchemaVersion = 2
+        ) {
+            if ([string]::IsNullOrEmpty($InventoryVersion)) { $InventoryVersion = $EpochVersion }
+            $snap = Join-Path $RootBackupDir $BackupIdValue
+            if (Test-Path -LiteralPath $snap) { Remove-Item -LiteralPath $snap -Recurse -Force }
+            New-Item -ItemType Directory -Path (Join-Path $snap 'postgres') -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $snap 'oscar-state.tar.gz'), "state-$BackupIdValue`n", $utf8NoBomCross)
+            [IO.File]::WriteAllText((Join-Path $snap 'archive.tar.gz'), "archive-$BackupIdValue`n", $utf8NoBomCross)
+            [IO.File]::WriteAllText((Join-Path $snap 'archive-generation-ids.txt'), "11111111-1111-4111-8111-111111111111`n", $utf8NoBomCross)
+            [IO.File]::WriteAllText((Join-Path $snap 'deployment-secrets.tar.gz.enc'), "secrets-$BackupIdValue`n", $utf8NoBomCross)
+            [IO.File]::WriteAllText((Join-Path $snap 'release-config.tar.gz'), "release-config-$BackupIdValue`n", $utf8NoBomCross)
+            [IO.File]::WriteAllText((Join-Path $snap 'postgres\PG_VERSION'), "19`n", $utf8NoBomCross)
+            $epochLines = @(
+                '{',
+                '  "format": "oscar-backup-epoch",',
+                "  `"version`": $SchemaVersion,",
+                '  "backupEpochId": "11111111-2222-4333-8444-555555555555",',
+                "  `"backupId`": `"$BackupIdValue`",",
+                '  "createdAt": "2026-11-01T12:00:00Z",',
+                "  `"oscarVersion`": `"$EpochVersion`",",
+                '  "postgresLsn": "0/1A000000",',
+                '  "archiveRoot": "/var/lib/oscar/archive",',
+                '  "secrets": "AES-256-CBC/PBKDF2 with HMAC-SHA-256 manifest authentication; key stored separately",',
+                '  "state": "CREATED"',
+                '}'
+            )
+            [IO.File]::WriteAllText((Join-Path $snap 'epoch.json'), ($epochLines -join "`n") + "`n", $utf8NoBomCross)
+            $invLines = @(
+                'format=oscar-image-inventory',
+                'version=1',
+                "application_name=oscar:$InventoryVersion",
+                'application_id=sha256:1111111111111111111111111111111111111111111111111111111111111111',
+                'application_repo_digests=null',
+                "application_version_label=$InventoryVersion",
+                "postgres_name=oscar-postgis:$InventoryVersion",
+                'postgres_id=sha256:2222222222222222222222222222222222222222222222222222222222222222',
+                'postgres_repo_digests=null',
+                "postgres_version_label=$InventoryVersion",
+                "postgres_storage_profile_label=$InventoryVersion",
+                'gateway_name=nginxinc/nginx-unprivileged:1.27-alpine',
+                'gateway_id=sha256:3333333333333333333333333333333333333333333333333333333333333333',
+                'gateway_repo_digests=null',
+                'created_at=2026-11-01T12:00:00Z'
+            )
+            [IO.File]::WriteAllText((Join-Path $snap 'image-inventory.txt'), ($invLines -join "`n") + "`n", $utf8NoBomCross)
+            $sumLines = New-Object System.Collections.Generic.List[string]
+            $stateSha = ''
+            foreach ($f in @(Get-ChildItem -LiteralPath $snap -File -Recurse | Sort-Object FullName)) {
+                $rel = $f.FullName.Substring($snap.Length).TrimStart('\', '/').Replace('\', '/')
+                $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($rel -ceq 'oscar-state.tar.gz') { $stateSha = $h }
+                $sumLines.Add("$h  ./$rel")
+            }
+            [IO.File]::WriteAllText((Join-Path $snap 'SHA256SUMS'), ($sumLines -join "`n") + "`n", $utf8NoBomCross)
+            $sumTag = Get-TestHmacBase64 ([IO.File]::ReadAllBytes((Join-Path $snap 'SHA256SUMS'))) $crossKey
+            [IO.File]::WriteAllText((Join-Path $snap 'SHA256SUMS.hmac'), "$sumTag`n", $utf8NoBomCross)
+            [IO.File]::WriteAllText((Join-Path $snap 'VERIFIED'), "2026-11-01T12:05:00Z`n", $utf8NoBomCross)
+            $jPrefix = "format=oscar-journal-backup-confirmation`nversion=2`nbackup_id=$BackupIdValue`noscar_state_sha256=$stateSha`n"
+            $jTag = Get-TestHmacBase64 ($utf8NoBomCross.GetBytes($jPrefix)) $crossKey
+            [IO.File]::WriteAllText((Join-Path $snap 'JOURNAL_CONFIRMED'), "${jPrefix}hmac_sha256=$jTag`n", $utf8NoBomCross)
+        }
+
+        function Write-SignedCurrentPointer([string]$RootBackupDir, [string]$BackupIdValue) {
+            $cPrefix = "format=oscar-current-backup`nversion=1`nbackup_id=$BackupIdValue`n"
+            $cTag = Get-TestHmacBase64 ($utf8NoBomCross.GetBytes($cPrefix)) $crossKey
+            [IO.File]::WriteAllText((Join-Path $RootBackupDir 'CURRENT'), "${cPrefix}hmac_sha256=$cTag`n", $utf8NoBomCross)
+        }
+
+        $BackupDirectory = $crossBackups
+        $BackupKeyFile = $crossKey
+        function Assert-Administrator {}
+        function Assert-Configured {}
+        function Assert-BackupKey {}
+        function Assert-BackupModeEnabled {}
+        function Assert-StorageRootIdentity([string]$Root, [string]$Kind) {}
+        function Assert-LocalImage([string]$Image) {}
+        function Assert-BackupCleanupAcl([string]$Path, [string]$Description) {}
+        function Assert-ProtectedAdministratorAcl([string]$Path, [string]$Description, [string[]]$AllowedAdditionalWriteSids = @()) {}
+        function Sync-DurableMetadata([string]$Path) {}
+        function Get-OscarImage { return "oscar:$curVer" }
+        function Get-PostgresImage { return "oscar-postgis:$curVer" }
+        function Confirm-PostgresBaseBackup([string]$Root, [string]$PostgresImage) {}
+        function Confirm-ReleaseConfigArchive([string]$Root, [string]$Image) {}
+        function Confirm-BackupArchiveMembers([string]$Root, [string]$Image, [int]$SchemaVersion) {}
+        function Get-EnvValue([string]$Name, [string]$Fallback) { if ($Name -ceq 'OSCAR_VERSION') { return $curVer }; return $Fallback }
+        function Get-ReleaseConfigVersion([string]$Root, [string]$Image) { return $priorVer }
+        function Get-ChecksumHmac([string]$Root, [string]$Image, [switch]$ReadOnly) {
+            return Get-TestHmacBase64 ([IO.File]::ReadAllBytes((Join-Path $Root 'SHA256SUMS'))) $BackupKeyFile
+        }
+        function Get-CurrentPointerHmac([string]$PointerPath, [string]$Image) {
+            $lines = @([IO.File]::ReadAllLines($PointerPath))
+            $prefix = ($lines[0..2] -join "`n") + "`n"
+            return Get-TestHmacBase64 ($utf8NoBomCross.GetBytes($prefix)) $BackupKeyFile
+        }
+        function Get-JournalConfirmationHmac([string]$ReceiptPath, [string]$Image) {
+            $lines = @([IO.File]::ReadAllLines($ReceiptPath))
+            $prefix = ($lines[0..3] -join "`n") + "`n"
+            return Get-TestHmacBase64 ($utf8NoBomCross.GetBytes($prefix)) $BackupKeyFile
+        }
+
+        New-SignedV2Snapshot $crossBackups $priorId $priorVer
+        New-SignedV2Snapshot $crossBackups $staleCurrentId $curVer
+        Write-SignedCurrentPointer $crossBackups $priorId
+        $abandonedPointerTemp = Join-Path $crossBackups '.CURRENT.tmp.0123456789abcdef0123456789abcdef'
+        [IO.File]::WriteAllText($abandonedPointerTemp, "abandoned`n", $utf8NoBomCross)
+
+        $priorDisposition = Get-BackupCleanupDisposition $priorId (Join-Path $crossBackups $priorId)
+        Assert-True ($priorDisposition.State -ceq 'PriorRelease' -and $priorDisposition.Version -ceq $priorVer) `
+            "Expected PriorRelease ($priorVer) disposition, got $($priorDisposition.State) / $($priorDisposition.Reason)."
+
+        $handoverWarnings = @(Invoke-SingleBackupRecoveryCleanup -AllowPriorReleaseCurrent 3>&1 | ForEach-Object { [string]$_ })
+        Assert-True ((($handoverWarnings -join "`n").Contains("Existing CURRENT snapshot $priorId belongs to prior OSCAR release $priorVer; preserving it untouched until the new $curVer recovery point commits."))) `
+            "Windows pre-backup prior-release handover did not emit expected warning: $($handoverWarnings -join ' | ')"
+        Assert-True ((Test-Path -LiteralPath (Join-Path $crossBackups $priorId) -PathType Container) -and
+            (Test-Path -LiteralPath (Join-Path $crossBackups $staleCurrentId) -PathType Container) -and
+            (-not (Test-Path -LiteralPath $abandonedPointerTemp))) `
+            'Windows pre-backup prior-release handover mutated snapshots or skipped abandoned CURRENT temp cleanup.'
+
+        $restoreCleanupRejected = $false
+        try { Invoke-SingleBackupRecoveryCleanup 3>$null } catch { $restoreCleanupRejected = $true }
+        Assert-True $restoreCleanupRejected 'Invoke-SingleBackupRecoveryCleanup without -AllowPriorReleaseCurrent accepted a prior-release CURRENT.'
+
+        $confirmPriorRejected = $false
+        try { Confirm-Backup $priorId -ReadOnly } catch { $confirmPriorRejected = $true }
+        Assert-True $confirmPriorRejected 'Confirm-Backup unexpectedly accepted a prior-release snapshot.'
+
+        $restoreCompatRejected = $false
+        try { Assert-RestoreCompatibility (Join-Path $crossBackups $priorId) } catch { $restoreCompatRejected = $true }
+        Assert-True $restoreCompatRejected 'Assert-RestoreCompatibility unexpectedly accepted a prior-release snapshot.'
+
+        New-SignedV2Snapshot $crossBackups $newCurrentId $curVer
+        Write-SignedCurrentPointer $crossBackups $newCurrentId
+        $postCommitWarnings = @(Invoke-SingleBackupRecoveryCleanup 3>&1 | ForEach-Object { [string]$_ })
+        Assert-True ((Test-Path -LiteralPath (Join-Path $crossBackups $newCurrentId) -PathType Container) -and
+            (Test-Path -LiteralPath (Join-Path $crossBackups $priorId) -PathType Container) -and
+            (-not (Test-Path -LiteralPath (Join-Path $crossBackups $staleCurrentId)))) `
+            'Windows post-commit cleanup failed to preserve prior-release snapshot while deleting stale same-release snapshot.'
+        Assert-True ((($postCommitWarnings -join "`n").Contains("Preserving authenticated prior-release ($priorVer) schema-version-2 recovery point for operator review/archival:"))) `
+            "Windows post-commit cleanup did not emit expected prior-release preservation warning: $($postCommitWarnings -join ' | ')"
+
+        foreach ($tamperCase in @('tampered_epoch', 'tampered_img_inv', 'mismatched_img_labels', 'missing_verified', 'missing_journal', 'forged_journal', 'forged_hmac', 'schema_v1', 'extra_file')) {
+            $tdir = Join-Path $crossRoot "tamper-$tamperCase"
+            New-Item -ItemType Directory -Path $tdir -Force | Out-Null
+            $tid = '20261102T120000Z-dead1234'
+            if ($tamperCase -ceq 'mismatched_img_labels') {
+                New-SignedV2Snapshot $tdir $tid $priorVer '4.0.1' 2
+            } elseif ($tamperCase -ceq 'schema_v1') {
+                New-SignedV2Snapshot $tdir $tid $priorVer $priorVer 1
+            } else {
+                New-SignedV2Snapshot $tdir $tid $priorVer
+            }
+            $tsnap = Join-Path $tdir $tid
+            switch -CaseSensitive ($tamperCase) {
+                'tampered_epoch' {
+                    $raw = [IO.File]::ReadAllText((Join-Path $tsnap 'epoch.json')).Replace("`"oscarVersion`": `"$priorVer`"", '"oscarVersion": "4.0.2"')
+                    [IO.File]::WriteAllText((Join-Path $tsnap 'epoch.json'), $raw, $utf8NoBomCross)
+                }
+                'tampered_img_inv' {
+                    $raw = [IO.File]::ReadAllText((Join-Path $tsnap 'image-inventory.txt')).Replace("application_version_label=$priorVer", 'application_version_label=4.0.2')
+                    [IO.File]::WriteAllText((Join-Path $tsnap 'image-inventory.txt'), $raw, $utf8NoBomCross)
+                }
+                'missing_verified' { Remove-Item -LiteralPath (Join-Path $tsnap 'VERIFIED') -Force }
+                'missing_journal' { Remove-Item -LiteralPath (Join-Path $tsnap 'JOURNAL_CONFIRMED') -Force }
+                'forged_journal' {
+                    $jLines = @([IO.File]::ReadAllLines((Join-Path $tsnap 'JOURNAL_CONFIRMED')))
+                    $jLines[4] = 'hmac_sha256=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+                    [IO.File]::WriteAllText((Join-Path $tsnap 'JOURNAL_CONFIRMED'), ($jLines -join "`n") + "`n", $utf8NoBomCross)
+                }
+                'forged_hmac' {
+                    [IO.File]::WriteAllText((Join-Path $tsnap 'SHA256SUMS.hmac'), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=`n", $utf8NoBomCross)
+                }
+                'extra_file' {
+                    [IO.File]::WriteAllText((Join-Path $tsnap 'untracked.txt'), "injected`n", $utf8NoBomCross)
+                }
+            }
+            Write-SignedCurrentPointer $tdir $tid
+            $BackupDirectory = $tdir
+            $tamperDisp = Get-BackupCleanupDisposition $tid $tsnap
+            Assert-True ($tamperDisp.State -cne 'PriorRelease' -and $tamperDisp.State -cne 'Accepted') `
+                "Windows tamper case '$tamperCase' was erroneously classified as $($tamperDisp.State)."
+            $tamperRejected = $false
+            try { Invoke-SingleBackupRecoveryCleanup -AllowPriorReleaseCurrent 3>$null } catch { $tamperRejected = $true }
+            Assert-True $tamperRejected "Windows Invoke-SingleBackupRecoveryCleanup -AllowPriorReleaseCurrent failed to reject tampered case '$tamperCase'."
+        }
+    }
+
+    # Verify compiled C# OscarArchiveFsWalker security invariants, error/warning
+    # parity, and multi-thousand-file 10-year scale performance on Windows 11.
+    & {
+        Initialize-ArchiveFsWalker
+        $walkerRoot = Join-Path $temporaryRoot 'walker-suite'
+        New-Item -ItemType Directory -Path $walkerRoot -Force | Out-Null
+
+        # 1. Valid archive tree + root .oscar-storage-root + fresh .partial handling
+        $validArchive = Join-Path $walkerRoot 'valid-archive'
+        $validProfileDir = Join-Path $validArchive 'datasets\observations\date=2026-10-17\profile=RAW_GATED'
+        New-Item -ItemType Directory -Path $validProfileDir -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $validArchive '.oscar-storage-root'), "root-id`n", $Utf8NoBom)
+        $gen1 = '11111111-1111-4111-8111-111111111111'
+        $gen2 = '22222222-2222-4222-8222-222222222222'
+        $validParquet = "datasets/observations/date=2026-10-17/profile=RAW_GATED/generation-$gen1.parquet"
+        $validSchemas = "datasets/observations/date=2026-10-17/profile=RAW_GATED/generation-$gen1.schemas.json.gz"
+        $validManifest = "datasets/observations/date=2026-10-17/profile=RAW_GATED/generation-$gen1.manifest.json"
+        $freshPartial = "datasets/observations/date=2026-10-17/profile=RAW_GATED/generation-$gen2.parquet.partial.tmp1"
+        foreach ($rel in @($validParquet, $validSchemas, $validManifest, $freshPartial)) {
+            [IO.File]::WriteAllText((Join-Path $validArchive ($rel.Replace('/', '\'))), "payload`n", $Utf8NoBom)
+        }
+        $candOut = Join-Path $walkerRoot 'valid-candidates.raw'
+        $walkOk = [OscarArchiveFsWalker]::WalkArchiveTree($validArchive, $candOut, $false)
+        Assert-True ($walkOk.Failures -eq 0 -and $walkOk.FreshPartials -eq 1 -and
+            $walkOk.Warnings.Count -eq 1 -and $walkOk.Warnings[0].Contains('two-hour in-progress window')) `
+            "OscarArchiveFsWalker failed on valid archive tree with fresh partial (failures=$($walkOk.Failures), fresh=$($walkOk.FreshPartials))."
+        $walkedLines = @([IO.File]::ReadAllLines($candOut) | Sort-Object)
+        Assert-True (($walkedLines -join '|') -ceq (@($validManifest, $validParquet, $validSchemas) -join '|')) `
+            "OscarArchiveFsWalker emitted unexpected candidate objects: $($walkedLines -join '|')"
+
+        $walkQuiesced = [OscarArchiveFsWalker]::WalkArchiveTree($validArchive, $candOut, $true)
+        Assert-True ($walkQuiesced.Failures -eq 1 -and $walkQuiesced.Errors[0].Contains('Archive partial exists while writers are quiesced')) `
+            'OscarArchiveFsWalker did not reject fresh .partial when RejectPartials is true.'
+
+        # 2. Stale .partial (>= 2 hours old) must fail even when RejectPartials is false
+        $partialPath = Join-Path $validArchive ($freshPartial.Replace('/', '\'))
+        [IO.File]::SetLastWriteTimeUtc($partialPath, [DateTime]::UtcNow.AddHours(-3))
+        $walkStale = [OscarArchiveFsWalker]::WalkArchiveTree($validArchive, $candOut, $false)
+        Assert-True ($walkStale.Failures -eq 1 -and $walkStale.FreshPartials -eq 0 -and
+            $walkStale.Errors[0].Contains('Stale archive partial (at least two hours old)')) `
+            'OscarArchiveFsWalker did not reject a 3-hour-old stale .partial file.'
+        Remove-Item -LiteralPath $partialPath -Force
+
+        # 3. Reparse point (NTFS Junction) must be rejected and NEVER recursed into
+        $outsideTarget = Join-Path $walkerRoot 'outside-target'
+        New-Item -ItemType Directory -Path $outsideTarget -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $outsideTarget 'poison-unvisited.txt'), "must-not-recurse`n", $Utf8NoBom)
+        $junctionArchive = Join-Path $walkerRoot 'junction-archive'
+        New-Item -ItemType Directory -Path (Join-Path $junctionArchive 'datasets\observations') -Force | Out-Null
+        $junctionPath = Join-Path $junctionArchive 'datasets\observations\date=2026-10-18'
+        New-Item -ItemType Junction -Path $junctionPath -Target $outsideTarget | Out-Null
+        try {
+            $walkJunction = [OscarArchiveFsWalker]::WalkArchiveTree($junctionArchive, $candOut, $false)
+            Assert-True ($walkJunction.Failures -eq 1 -and
+                $walkJunction.Errors[0].Contains('Unsafe reparse-point archive entry: datasets/observations/date=2026-10-18')) `
+                "OscarArchiveFsWalker did not reject or stop recursing at NTFS junction (failures=$($walkJunction.Failures): $($walkJunction.Errors -join '; '))."
+        } finally {
+            if (Test-Path -LiteralPath $junctionPath) { [IO.Directory]::Delete($junctionPath) }
+        }
+
+        # 4. .oscar-storage-root as directory, nested marker, bad directory, bad file, unsafe path, bad partial
+        $badArchive = Join-Path $walkerRoot 'bad-archive'
+        New-Item -ItemType Directory -Path (Join-Path $badArchive '.oscar-storage-root') -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $badArchive 'datasets\rogue-dir') -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $badArchive 'datasets\observations\date=2026-10-17\profile=RAW_GATED') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $badArchive 'datasets\.oscar-storage-root'), "nested`n", $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $badArchive 'datasets\observations\bad space.txt'), "unsafe`n", $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $badArchive 'datasets\observations\stray.partial'), "bad-partial`n", $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $badArchive 'datasets\observations\date=2026-10-17\profile=RAW_GATED\notes.txt'), "bad-file`n", $Utf8NoBom)
+        $walkBad = [OscarArchiveFsWalker]::WalkArchiveTree($badArchive, $candOut, $false)
+        $badJoined = $walkBad.Errors -join "`n"
+        Assert-True ($walkBad.Failures -eq 6 -and
+            $badJoined.Contains('Archive root identity marker is not a regular file: .oscar-storage-root') -and
+            $badJoined.Contains('Archive directory is outside the approved datasets layout: datasets/rogue-dir') -and
+            $badJoined.Contains('Archive file is outside the approved generation-object layout: datasets/.oscar-storage-root') -and
+            $badJoined.Contains('Unsafe archive filesystem path: datasets/observations/bad space.txt') -and
+            $badJoined.Contains('Archive partial is outside the approved generation-object layout: datasets/observations/stray.partial') -and
+            $badJoined.Contains('Archive file is outside the approved generation-object layout: datasets/observations/date=2026-10-17/profile=RAW_GATED/notes.txt')) `
+            "OscarArchiveFsWalker missed expected diagnostic(s) (failures=$($walkBad.Failures)): $badJoined"
+
+        # 5. End-to-end Test-ArchiveFilesystemRegistration performance & scale sanity (4,500 files across 30 days)
+        $scaleArchive = Join-Path $walkerRoot 'scale-archive'
+        New-Item -ItemType Directory -Path $scaleArchive -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $scaleArchive '.oscar-storage-root'), "scale-root`n", $Utf8NoBom)
+        $scaleCatalog = New-Object 'System.Collections.Generic.List[string]'
+        $baseDate = [DateTime]::SpecifyKind([DateTime]::Parse('2026-01-01'), [DateTimeKind]::Utc)
+        for ($d = 0; $d -lt 30; $d++) {
+            $dayStr = $baseDate.AddDays($d).ToString('yyyy-MM-dd')
+            $profDir = Join-Path $scaleArchive "datasets\observations\date=$dayStr\profile=RAW_GATED"
+            [void][IO.Directory]::CreateDirectory($profDir)
+            for ($g = 0; $g -lt 50; $g++) {
+                $uuid = '{0:x8}-0000-4000-8000-{1:x12}' -f ($d + 1), ($g + 1)
+                foreach ($ext in @('parquet', 'schemas.json.gz', 'manifest.json')) {
+                    $fileName = "generation-$uuid.$ext"
+                    [IO.File]::WriteAllBytes((Join-Path $profDir $fileName), [byte[]]@())
+                    $scaleCatalog.Add("datasets/observations/date=$dayStr/profile=RAW_GATED/$fileName")
+                }
+            }
+        }
+        $savedArchiveDirectory = $ArchiveDirectory
+        try {
+            $ArchiveDirectory = $scaleArchive
+            function Write-PsqlLinesToFile([string]$Sql, [string]$Path) {
+                [IO.File]::WriteAllLines($Path, $scaleCatalog, $Utf8NoBom)
+            }
+            $scaleTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            Test-ArchiveFilesystemRegistration
+            $scaleTimer.Stop()
+            Assert-True ($scaleTimer.Elapsed.TotalSeconds -lt 15.0) `
+                "Test-ArchiveFilesystemRegistration took $($scaleTimer.Elapsed.TotalSeconds)s for 4,500 files (expected < 15s)."
+
+            # Inject 1 unregistered orphan and verify Test-ArchiveFilesystemRegistration fails
+            $orphanRel = 'datasets/observations/date=2026-01-01/profile=RAW_GATED/generation-deadbeef-0000-4000-8000-000000009999.parquet'
+            [IO.File]::WriteAllBytes((Join-Path $scaleArchive ($orphanRel.Replace('/', '\'))), [byte[]]@())
+            $orphanRejected = $false
+            try { Test-ArchiveFilesystemRegistration 2>$null } catch { $orphanRejected = $_.Exception.Message -like '*1 archive filesystem reconciliation failure*' }
+            Assert-True $orphanRejected 'Test-ArchiveFilesystemRegistration did not fail on a single unregistered orphan in a 4,500-file archive.'
+        } finally {
+            $ArchiveDirectory = $savedArchiveDirectory
+        }
+    }
+
+    # Verify Windows Detached Host-Agent Admin Bridge (oscar-host-admin.ps1):
+    # async stdout/stderr pipe draining (no multi-MB deadlock), live heartbeat
+    # refresh during long-running actions, per-action timeout with process-tree
+    # cleanup, and non-wedging recovery for subsequent requests.
+    & {
+        $haWork = Join-Path $temporaryRoot 'host-admin-ps5-suite'
+        $haRel = Join-Path $haWork 'release'
+        $haCtrl = Join-Path $haWork 'control'
+        New-Item -ItemType Directory -Path $haRel, $haCtrl -Force | Out-Null
+        Copy-Item -LiteralPath $hostAdminScript -Destination (Join-Path $haRel 'oscar-host-admin.ps1')
+        [IO.File]::WriteAllText((Join-Path $haRel '.env'), "OSCAR_VERSION=4.2.0-test`n", $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $haRel '.env.example'), "OSCAR_VERSION=4.2.0-test`n", $Utf8NoBom)
+
+        # Stub scripts for Invoke-HostPowerShellScript direct unit tests
+        [IO.File]::WriteAllText((Join-Path $haRel 'stub-noisy.ps1'), @'
+param([string]$Tag = '')
+Write-Output "TAG=$Tag"
+$chunk = 'X' * 200
+for ($i = 0; $i -lt 900; $i++) {
+    Write-Output "OUT-$i-$chunk"
+    if (($i % 3) -eq 0) { [Console]::Error.WriteLine("ERR-$i-$chunk") }
+}
+Write-Output 'NOISY-DONE'
+'@, $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $haRel 'stub-slow.ps1'), @'
+Write-Output 'SLOW-START'
+Start-Sleep -Seconds 4
+Write-Output 'SLOW-DONE'
+'@, $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $haRel 'stub-hang.ps1'), @'
+Write-Output 'HANG-START'
+[Console]::Out.Flush()
+$child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoLogo', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60') -PassThru -WindowStyle Hidden
+Start-Sleep -Seconds 60
+'@, $Utf8NoBom)
+
+        # Stub oscar-setup.ps1 and oscar-ups.ps1 for end-to-end process-once tests
+        [IO.File]::WriteAllText((Join-Path $haRel 'oscar-setup.ps1'), @'
+param(
+    [string]$Command = '',
+    [string]$StorageAction = ''
+)
+if ($env:OSCAR_TEST_SETUP_MODE -ceq 'slow') {
+    Write-Output 'Slow archive status running...'
+    Start-Sleep -Seconds 4
+    Write-Output 'Archive status OK after slow walk.'
+    exit 0
+}
+if ($env:OSCAR_TEST_SETUP_MODE -ceq 'hang') {
+    Write-Output 'Simulated hung archive status...'
+    [Console]::Out.Flush()
+    Start-Sleep -Seconds 60
+    exit 0
+}
+Write-Output "Stub setup $Command $StorageAction OK"
+'@, $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $haRel 'oscar-ups.ps1'), @'
+param([string]$Sub = 'status')
+Write-Output "UPS monitoring: ONLINE ($Sub)"
+'@, $Utf8NoBom)
+
+        # Direct function tests in isolated child scope
+        & {
+            . (Join-Path $haRel 'oscar-host-admin.ps1') help | Out-Null
+            Assert-True ((ConvertTo-Win32ArgString @('plain', 'two words', 'quote"here', 'C:\dir space\', '')) -ceq 'plain "two words" "quote\"here" "C:\dir space\\" ""') `
+                'ConvertTo-Win32ArgString did not encode Win32 argv edge cases cleanly.'
+            Assert-True ((Get-ActionTimeoutSeconds 'archive-verify') -eq 1800) 'archive-verify timeout must default to 1800s.'
+            Assert-True ((Get-ActionTimeoutSeconds 'archive-status') -eq 300) 'archive-status timeout must default to 300s.'
+
+            $noisyRes = Invoke-HostPowerShellScript -ScriptName 'stub-noisy.ps1' -Arguments @('space "arg" test') -TimeoutSeconds 30
+            Assert-True ($noisyRes.ExitCode -eq 0 -and (-not $noisyRes.TimedOut) -and
+                $noisyRes.Output.Contains('TAG=space "arg" test') -and
+                $noisyRes.Output.Contains('OUT-0-') -and $noisyRes.Output.Contains('ERR-0-')) `
+                "Invoke-HostPowerShellScript failed or deadlocked on multi-hundred-KiB stdout/stderr (rc=$($noisyRes.ExitCode))."
+
+            $script:HaHeartbeatTicks = 0
+            $slowRes = Invoke-HostPowerShellScript -ScriptName 'stub-slow.ps1' -TimeoutSeconds 15 -HeartbeatIntervalSeconds 1 -OnHeartbeat { $script:HaHeartbeatTicks++ }
+            Assert-True ($slowRes.ExitCode -eq 0 -and (-not $slowRes.TimedOut) -and
+                $slowRes.Output.Contains('SLOW-DONE') -and $script:HaHeartbeatTicks -ge 2) `
+                "Invoke-HostPowerShellScript did not refresh heartbeats during slow execution (rc=$($slowRes.ExitCode), ticks=$($script:HaHeartbeatTicks))."
+
+            $hangTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            $hangRes = Invoke-HostPowerShellScript -ScriptName 'stub-hang.ps1' -TimeoutSeconds 2 -HeartbeatIntervalSeconds 1
+            $hangTimer.Stop()
+            Assert-True ($hangRes.ExitCode -eq 124 -and $hangRes.TimedOut -and
+                $hangRes.Output.Contains('timed out after 2s') -and $hangTimer.Elapsed.TotalSeconds -lt 12.0) `
+                "Invoke-HostPowerShellScript did not terminate hung child process tree promptly (rc=$($hangRes.ExitCode), elapsed=$($hangTimer.Elapsed.TotalSeconds)s)."
+        }
+
+        # End-to-end process-once heartbeat refresh + timeout recovery (non-wedging!)
+        $savedHaEnv = @{
+            OSCAR_HOST_ADMIN_ALLOW_NONADMIN         = $env:OSCAR_HOST_ADMIN_ALLOW_NONADMIN
+            OSCAR_HOST_ADMIN_CONTROL_DIR            = $env:OSCAR_HOST_ADMIN_CONTROL_DIR
+            OSCAR_HOST_ADMIN_CMD_TIMEOUT_SEC        = $env:OSCAR_HOST_ADMIN_CMD_TIMEOUT_SEC
+            OSCAR_HOST_ADMIN_HEARTBEAT_INTERVAL_SEC = $env:OSCAR_HOST_ADMIN_HEARTBEAT_INTERVAL_SEC
+            OSCAR_TEST_SETUP_MODE                   = $env:OSCAR_TEST_SETUP_MODE
+        }
+        try {
+            $env:OSCAR_HOST_ADMIN_ALLOW_NONADMIN = '1'
+            $env:OSCAR_HOST_ADMIN_CONTROL_DIR = $haCtrl
+            $env:OSCAR_HOST_ADMIN_HEARTBEAT_INTERVAL_SEC = '1'
+            $env:OSCAR_HOST_ADMIN_CMD_TIMEOUT_SEC = '15'
+            $env:OSCAR_TEST_SETUP_MODE = 'slow'
+
+            [IO.File]::WriteAllText((Join-Path $haCtrl 'request.json'), '{"schemaVersion":1,"requestId":"req-ps-slow","action":"archive-status","requestedBy":"admin","requestedAtUtc":"2026-12-06T00:00:00Z","params":{}}', $Utf8NoBom)
+            $bgSlow = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', (Join-Path $haRel 'oscar-host-admin.ps1'), 'process-once') -PassThru -WindowStyle Hidden
+            $seenBusyHeartbeats = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+            $pollSw = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not $bgSlow.HasExited -and $pollSw.Elapsed.TotalSeconds -lt 15) {
+                $stFile = Join-Path $haCtrl 'status.json'
+                if (Test-Path -LiteralPath $stFile -PathType Leaf) {
+                    try {
+                        $stObj = [IO.File]::ReadAllText($stFile, $Utf8NoBom) | ConvertFrom-Json
+                        if ($stObj.busy -and $stObj.activeRequestId -ceq 'req-ps-slow' -and $stObj.activeAction -ceq 'archive-status') {
+                            [void]$seenBusyHeartbeats.Add([string]$stObj.lastHeartbeatUtc)
+                        }
+                    } catch {}
+                }
+                Start-Sleep -Milliseconds 300
+            }
+            $bgSlow.WaitForExit()
+            Assert-True ($bgSlow.ExitCode -eq 0) "oscar-host-admin.ps1 slow process-once exited $($bgSlow.ExitCode)."
+            Assert-True ($seenBusyHeartbeats.Count -ge 2) "Windows Host-Admin bridge did not refresh status.json lastHeartbeatUtc while busy (distinct timestamps=$($seenBusyHeartbeats.Count))."
+            $slowResultDoc = [IO.File]::ReadAllText((Join-Path $haCtrl 'results\req-ps-slow.json'), $Utf8NoBom) | ConvertFrom-Json
+            $slowStatusDoc = [IO.File]::ReadAllText((Join-Path $haCtrl 'status.json'), $Utf8NoBom) | ConvertFrom-Json
+            Assert-True ($slowResultDoc.state -ceq 'SUCCEEDED' -and $slowResultDoc.exitCode -eq 0 -and (-not $slowStatusDoc.busy)) `
+                'Windows Host-Admin bridge did not transition cleanly from busy=true to SUCCEEDED / busy=false.'
+
+            # Now test hung action timeout (2s) -> exitCode=124, busy=false, and follow-up ups-status succeeds!
+            $env:OSCAR_HOST_ADMIN_CMD_TIMEOUT_SEC = '2'
+            $env:OSCAR_TEST_SETUP_MODE = 'hang'
+            [IO.File]::WriteAllText((Join-Path $haCtrl 'request.json'), '{"schemaVersion":1,"requestId":"req-ps-hang","action":"archive-status","requestedBy":"admin","requestedAtUtc":"2026-12-06T00:00:10Z","params":{}}', $Utf8NoBom)
+            $hangProcSw = [System.Diagnostics.Stopwatch]::StartNew()
+            $hangProc = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', (Join-Path $haRel 'oscar-host-admin.ps1'), 'process-once') -Wait -PassThru -WindowStyle Hidden
+            $hangProcSw.Stop()
+            Assert-True ($hangProc.ExitCode -eq 0 -and $hangProcSw.Elapsed.TotalSeconds -lt 12.0) `
+                "oscar-host-admin.ps1 hung-action process-once failed or stalled (rc=$($hangProc.ExitCode), elapsed=$($hangProcSw.Elapsed.TotalSeconds)s)."
+            $hangResultDoc = [IO.File]::ReadAllText((Join-Path $haCtrl 'results\req-ps-hang.json'), $Utf8NoBom) | ConvertFrom-Json
+            $hangStatusDoc = [IO.File]::ReadAllText((Join-Path $haCtrl 'status.json'), $Utf8NoBom) | ConvertFrom-Json
+            Assert-True ($hangResultDoc.state -ceq 'FAILED' -and $hangResultDoc.exitCode -eq 124 -and
+                $hangResultDoc.redactedOutput.Contains('timed out after 2s') -and (-not $hangStatusDoc.busy)) `
+                "Windows Host-Admin bridge did not record exitCode=124 / busy=false after action timeout: $($hangResultDoc | ConvertTo-Json -Compress)"
+
+            $env:OSCAR_HOST_ADMIN_CMD_TIMEOUT_SEC = '15'
+            $env:OSCAR_TEST_SETUP_MODE = ''
+            [IO.File]::WriteAllText((Join-Path $haCtrl 'request.json'), '{"schemaVersion":1,"requestId":"req-ps-after-timeout","action":"ups-status","requestedBy":"admin","requestedAtUtc":"2026-12-06T00:00:20Z","params":{}}', $Utf8NoBom)
+            $recoverProc = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', (Join-Path $haRel 'oscar-host-admin.ps1'), 'process-once') -Wait -PassThru -WindowStyle Hidden
+            Assert-True ($recoverProc.ExitCode -eq 0) 'oscar-host-admin.ps1 recovery process-once exited non-zero.'
+            $recoverDoc = [IO.File]::ReadAllText((Join-Path $haCtrl 'results\req-ps-after-timeout.json'), $Utf8NoBom) | ConvertFrom-Json
+            Assert-True ($recoverDoc.state -ceq 'SUCCEEDED' -and $recoverDoc.exitCode -eq 0 -and $recoverDoc.redactedOutput.Contains('ONLINE')) `
+                'Windows Host-Admin bridge remained wedged after child script timeout.'
+        } finally {
+            foreach ($ek in $savedHaEnv.Keys) {
+                if ($null -eq $savedHaEnv[$ek]) {
+                    Remove-Item "Env:$ek" -ErrorAction SilentlyContinue
+                } else {
+                    Set-Item "Env:$ek" -Value $savedHaEnv[$ek]
+                }
+            }
         }
     }
 

@@ -1072,9 +1072,9 @@ function Write-ComposeShellInputOutputToFile([string]$InputText, [string[]]$Argu
         $pinned = @(
             'compose', '--project-name', 'oscar', '--env-file', (Join-Path $ScriptRoot '.env'),
             '--file', (Join-Path $ScriptRoot 'compose.yaml')) + $Arguments
-        $writer = [IO.StreamWriter]::new($Path, $false, $Utf8NoBom)
+        $writer = [IO.StreamWriter]::new($Path, $false, $Utf8NoBom, 65536)
         $writer.NewLine = "`n"
-        (ConvertTo-ShellStdin $InputText) | & docker @pinned | ForEach-Object { $writer.WriteLine(([string]$_).TrimEnd("`r")) }
+        (ConvertTo-ShellStdin $InputText) | & docker @pinned | . { process { $writer.WriteLine(([string]$_).TrimEnd("`r")) } }
         $exitCode = $LASTEXITCODE
         $writer.Flush()
         if ($exitCode -ne 0) { Fail "docker compose shell stream exited with code $exitCode." }
@@ -1143,7 +1143,8 @@ function Write-ImageInventory([string]$Root) {
     [IO.File]::WriteAllLines((Join-Path $Root 'image-inventory.txt'), $lines, $Utf8NoBom)
 }
 
-function Read-ImageInventory([string]$Root) {
+function Read-ImageInventory([string]$Root, [string]$ExpectedReleaseVersion = '') {
+    if ([string]::IsNullOrEmpty($ExpectedReleaseVersion)) { $ExpectedReleaseVersion = $RequiredReleaseVersion }
     $path = Join-Path $Root 'image-inventory.txt'
     if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         Fail 'Authenticated image inventory is missing or is a reparse point.'
@@ -1164,7 +1165,12 @@ function Read-ImageInventory([string]$Root) {
     foreach ($key in @('application_name','postgres_name','gateway_name')) { if ($inventory[$key] -notmatch '^[A-Za-z0-9][A-Za-z0-9._/@:-]*$') { Fail "Image inventory has an invalid $key." } }
     foreach ($key in @('application_id','postgres_id','gateway_id')) { if ($inventory[$key] -notmatch '^sha256:[0-9a-f]{64}$') { Fail "Image inventory has an invalid $key." } }
     foreach ($key in @('application_repo_digests','postgres_repo_digests','gateway_repo_digests')) { if ($inventory[$key] -notmatch '^(?:null|\[(?:"[A-Za-z0-9._/@:+-]+"(?:,"[A-Za-z0-9._/@:+-]+")*)?\])$') { Fail "Image inventory has an invalid $key." } }
-    if ($inventory.application_version_label -cne $RequiredReleaseVersion -or $inventory.postgres_version_label -cne $RequiredReleaseVersion -or $inventory.postgres_storage_profile_label -cne $RequiredReleaseVersion) { Fail 'Image inventory release labels do not match this OSCAR release.' }
+    if ($inventory.application_version_label -cne $ExpectedReleaseVersion -or $inventory.postgres_version_label -cne $ExpectedReleaseVersion -or $inventory.postgres_storage_profile_label -cne $ExpectedReleaseVersion) {
+        if ($ExpectedReleaseVersion -ceq $RequiredReleaseVersion) {
+            Fail 'Image inventory release labels do not match this OSCAR release.'
+        }
+        Fail "Image inventory release labels do not match expected OSCAR release $ExpectedReleaseVersion."
+    }
     if ($inventory.created_at -notmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$') { Fail 'Image inventory creation time is invalid.' }
     return $inventory
 }
@@ -1384,23 +1390,414 @@ function Resolve-ConfinedArchivePath([string]$Relative, [switch]$AllowMissing) {
     return Resolve-ConfinedStorageFile $ArchiveDirectory $Relative -AllowMissing:$AllowMissing
 }
 
+function Initialize-ArchiveFsWalker {
+    if ('OscarArchiveFsWalker' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+
+public sealed class OscarArchiveFsWalkResult {
+    public const int MaxDiagnostics = 1000;
+    public long Failures;
+    public long FreshPartials;
+    public readonly List<string> Errors = new List<string>();
+    public readonly List<string> Warnings = new List<string>();
+
+    public void AddError(string message) {
+        Failures++;
+        if (Errors.Count < MaxDiagnostics) {
+            Errors.Add(message);
+        }
+    }
+
+    public void AddWarning(string message) {
+        FreshPartials++;
+        if (Warnings.Count < MaxDiagnostics) {
+            Warnings.Add(message);
+        }
+    }
+}
+
+public sealed class OscarArchiveCompareResult {
+    public const int MaxDiagnostics = 1000;
+    public long Failures;
+    public readonly List<string> UnregisteredPaths = new List<string>();
+
+    public void AddUnregistered(string path) {
+        Failures++;
+        if (UnregisteredPaths.Count < MaxDiagnostics) {
+            UnregisteredPaths.Add(path);
+        }
+    }
+}
+
+public static class OscarArchiveFsWalker {
+    private const int IoBufferBytes = 65536;
+    private const int MergeFanIn = 16;
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+
+    private static readonly Regex RelativePathRegex = new Regex(
+        @"^[A-Za-z0-9][A-Za-z0-9._/+=-]*\z",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex ParentSegmentRegex = new Regex(
+        @"(^|/)\.\.(/|\z)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex DirDateRegex = new Regex(
+        @"^datasets/observations/date=[0-9]{4}-[0-9]{2}-[0-9]{2}\z",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex DirProfileRegex = new Regex(
+        @"^datasets/observations/date=[0-9]{4}-[0-9]{2}-[0-9]{2}/profile=[A-Za-z0-9_-]+\z",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex ObjectPathRegex = new Regex(
+        @"^datasets/observations/date=[0-9]{4}-[0-9]{2}-[0-9]{2}/profile=[A-Za-z0-9_-]+/generation-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.(?:parquet|schemas\.json\.gz|manifest\.json)\z",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex PartialPathRegex = new Regex(
+        @"^datasets/observations/date=[0-9]{4}-[0-9]{2}-[0-9]{2}/profile=[A-Za-z0-9_-]+/generation-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.(?:parquet|schemas\.json\.gz|manifest\.json)\.partial.*\z",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private struct WalkDir {
+        public DirectoryInfo Directory;
+        public string RelativePrefix;
+
+        public WalkDir(DirectoryInfo directory, string relativePrefix) {
+            Directory = directory;
+            RelativePrefix = relativePrefix;
+        }
+    }
+
+    public static bool IsRelativeObjectPath(string value) {
+        if (string.IsNullOrEmpty(value)) return false;
+        if (!RelativePathRegex.IsMatch(value)) return false;
+        if (Path.IsPathRooted(value)) return false;
+        if (ParentSegmentRegex.IsMatch(value)) return false;
+        if (value.IndexOf("//", StringComparison.Ordinal) >= 0) return false;
+        return true;
+    }
+
+    public static bool IsArchiveObjectPath(string value) {
+        return IsRelativeObjectPath(value) && ObjectPathRegex.IsMatch(value);
+    }
+
+    public static string FindFirstInvalidCatalogPath(string catalogPath) {
+        using (StreamReader reader = new StreamReader(catalogPath, Utf8NoBom, true, IoBufferBytes)) {
+            string line;
+            while ((line = reader.ReadLine()) != null) {
+                if (!IsArchiveObjectPath(line)) {
+                    return line;
+                }
+            }
+        }
+        return null;
+    }
+
+    public static OscarArchiveFsWalkResult WalkArchiveTree(
+        string rootPath,
+        string candidateOutputPath,
+        bool rejectPartials
+    ) {
+        OscarArchiveFsWalkResult result = new OscarArchiveFsWalkResult();
+        string fullRoot = Path.GetFullPath(rootPath);
+        Stack<WalkDir> pending = new Stack<WalkDir>();
+        pending.Push(new WalkDir(new DirectoryInfo(fullRoot), string.Empty));
+
+        using (StreamWriter writer = new StreamWriter(candidateOutputPath, false, Utf8NoBom, IoBufferBytes)) {
+            writer.NewLine = "\n";
+            while (pending.Count > 0) {
+                WalkDir current = pending.Pop();
+                foreach (FileSystemInfo entry in current.Directory.EnumerateFileSystemInfos()) {
+                    string name = entry.Name;
+                    string relative = current.RelativePrefix.Length == 0
+                        ? name
+                        : (current.RelativePrefix + "/" + name);
+                    FileAttributes attrs = entry.Attributes;
+                    if ((attrs & FileAttributes.ReparsePoint) != 0) {
+                        result.AddError("Unsafe reparse-point archive entry: " + relative);
+                        continue;
+                    }
+                    // The administrator-owned root identity is host metadata, not an
+                    // archive object. Only its exact root-level name is exempt from
+                    // the narrower object-path grammar.
+                    if (string.Equals(relative, ".oscar-storage-root", StringComparison.Ordinal)) {
+                        if (!(entry is FileInfo) || (attrs & FileAttributes.Directory) != 0 || (attrs & FileAttributes.Device) != 0) {
+                            result.AddError("Archive root identity marker is not a regular file: " + relative);
+                        }
+                        continue;
+                    }
+                    if (!IsRelativeObjectPath(relative)) {
+                        result.AddError("Unsafe archive filesystem path: " + relative);
+                        continue;
+                    }
+                    if ((attrs & FileAttributes.Device) != 0) {
+                        result.AddError("Unsafe non-regular archive entry: " + relative);
+                        continue;
+                    }
+                    DirectoryInfo dirEntry = entry as DirectoryInfo;
+                    if (dirEntry != null) {
+                        bool validDirectory =
+                            string.Equals(relative, "datasets", StringComparison.Ordinal) ||
+                            string.Equals(relative, "datasets/observations", StringComparison.Ordinal) ||
+                            DirDateRegex.IsMatch(relative) ||
+                            DirProfileRegex.IsMatch(relative);
+                        if (!validDirectory) {
+                            result.AddError("Archive directory is outside the approved datasets layout: " + relative);
+                        }
+                        pending.Push(new WalkDir(dirEntry, relative));
+                        continue;
+                    }
+                    FileInfo fileEntry = entry as FileInfo;
+                    if (fileEntry != null) {
+                        if (name.IndexOf(".partial", StringComparison.Ordinal) >= 0) {
+                            if (!PartialPathRegex.IsMatch(relative)) {
+                                result.AddError("Archive partial is outside the approved generation-object layout: " + relative);
+                                continue;
+                            }
+                            if (rejectPartials) {
+                                result.AddError("Archive partial exists while writers are quiesced: " + relative);
+                            } else if ((DateTime.UtcNow - fileEntry.LastWriteTimeUtc).TotalSeconds >= 7200.0) {
+                                result.AddError("Stale archive partial (at least two hours old): " + relative);
+                            } else {
+                                result.AddWarning("Archive partial is still within the two-hour in-progress window: " + relative);
+                            }
+                            continue;
+                        }
+                        if (!ObjectPathRegex.IsMatch(relative)) {
+                            result.AddError("Archive file is outside the approved generation-object layout: " + relative);
+                        } else {
+                            writer.WriteLine(relative);
+                        }
+                        continue;
+                    }
+                    result.AddError("Unsafe non-regular archive entry: " + relative);
+                }
+            }
+        }
+        return result;
+    }
+
+    public static void WriteSortedUniqueChunk(List<string> lines, string destinationPath) {
+        lines.Sort(StringComparer.Ordinal);
+        using (StreamWriter writer = new StreamWriter(destinationPath, false, Utf8NoBom, IoBufferBytes)) {
+            writer.NewLine = "\n";
+            string previous = null;
+            bool hasPrevious = false;
+            for (int i = 0; i < lines.Count; i++) {
+                string line = lines[i];
+                if (!hasPrevious || !StringComparer.Ordinal.Equals(previous, line)) {
+                    writer.WriteLine(line);
+                    previous = line;
+                    hasPrevious = true;
+                }
+            }
+        }
+    }
+
+    public static void MergeSortedFiles(string leftPath, string rightPath, string destinationPath) {
+        StreamReader left = null;
+        StreamReader right = null;
+        StreamWriter writer = null;
+        try {
+            left = new StreamReader(leftPath, Utf8NoBom, true, IoBufferBytes);
+            right = new StreamReader(rightPath, Utf8NoBom, true, IoBufferBytes);
+            writer = new StreamWriter(destinationPath, false, Utf8NoBom, IoBufferBytes);
+            writer.NewLine = "\n";
+            string leftLine = left.ReadLine();
+            string rightLine = right.ReadLine();
+            string previous = null;
+            bool hasPrevious = false;
+            while (leftLine != null || rightLine != null) {
+                string selected;
+                if (rightLine == null) {
+                    selected = leftLine;
+                    leftLine = left.ReadLine();
+                } else if (leftLine == null) {
+                    selected = rightLine;
+                    rightLine = right.ReadLine();
+                } else {
+                    int cmp = StringComparer.Ordinal.Compare(leftLine, rightLine);
+                    if (cmp < 0) {
+                        selected = leftLine;
+                        leftLine = left.ReadLine();
+                    } else if (cmp > 0) {
+                        selected = rightLine;
+                        rightLine = right.ReadLine();
+                    } else {
+                        selected = leftLine;
+                        leftLine = left.ReadLine();
+                        rightLine = right.ReadLine();
+                    }
+                }
+                if (!hasPrevious || !StringComparer.Ordinal.Equals(previous, selected)) {
+                    writer.WriteLine(selected);
+                    previous = selected;
+                    hasPrevious = true;
+                }
+            }
+        } finally {
+            if (writer != null) writer.Dispose();
+            if (right != null) right.Dispose();
+            if (left != null) left.Dispose();
+        }
+    }
+
+    private static void MergeSortedFileGroup(List<string> inputPaths, string destinationPath) {
+        if (inputPaths.Count == 2) {
+            MergeSortedFiles(inputPaths[0], inputPaths[1], destinationPath);
+            return;
+        }
+        int k = inputPaths.Count;
+        StreamReader[] readers = new StreamReader[k];
+        string[] current = new string[k];
+        StreamWriter writer = null;
+        try {
+            int readerBuffer = 16384;
+            for (int i = 0; i < k; i++) {
+                readers[i] = new StreamReader(inputPaths[i], Utf8NoBom, true, readerBuffer);
+                current[i] = readers[i].ReadLine();
+            }
+            writer = new StreamWriter(destinationPath, false, Utf8NoBom, IoBufferBytes);
+            writer.NewLine = "\n";
+            string previous = null;
+            bool hasPrevious = false;
+            while (true) {
+                int bestIndex = -1;
+                string bestValue = null;
+                for (int i = 0; i < k; i++) {
+                    string val = current[i];
+                    if (val == null) continue;
+                    if (bestIndex < 0 || StringComparer.Ordinal.Compare(val, bestValue) < 0) {
+                        bestIndex = i;
+                        bestValue = val;
+                    }
+                }
+                if (bestIndex < 0) break;
+                for (int i = 0; i < k; i++) {
+                    if (current[i] != null && StringComparer.Ordinal.Equals(current[i], bestValue)) {
+                        current[i] = readers[i].ReadLine();
+                    }
+                }
+                if (!hasPrevious || !StringComparer.Ordinal.Equals(previous, bestValue)) {
+                    writer.WriteLine(bestValue);
+                    previous = bestValue;
+                    hasPrevious = true;
+                }
+            }
+        } finally {
+            if (writer != null) writer.Dispose();
+            for (int i = 0; i < k; i++) {
+                if (readers[i] != null) readers[i].Dispose();
+            }
+        }
+    }
+
+    public static void SortUniqueFileExternal(string inputPath, string outputPath, int chunkLineLimit) {
+        if (chunkLineLimit < 1 || chunkLineLimit > 65536) {
+            throw new ArgumentOutOfRangeException("chunkLineLimit", "Archive audit sort chunk size must be between 1 and 65536 lines.");
+        }
+        string parentDir = Path.GetDirectoryName(outputPath);
+        if (string.IsNullOrEmpty(parentDir)) {
+            parentDir = ".";
+        }
+        string sortRoot = Path.Combine(parentDir, "sort-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sortRoot);
+        try {
+            List<string> buffer = new List<string>(chunkLineLimit);
+            int chunkCount = 0;
+            using (StreamReader reader = new StreamReader(inputPath, Utf8NoBom, true, IoBufferBytes)) {
+                string line;
+                while ((line = reader.ReadLine()) != null) {
+                    if (line.Length == 0) continue;
+                    buffer.Add(line);
+                    if (buffer.Count >= chunkLineLimit) {
+                        string chunkPath = Path.Combine(sortRoot, string.Format("pass-0000-{0:D8}.txt", chunkCount));
+                        WriteSortedUniqueChunk(buffer, chunkPath);
+                        buffer.Clear();
+                        chunkCount++;
+                    }
+                }
+            }
+            if (buffer.Count != 0) {
+                string chunkPath = Path.Combine(sortRoot, string.Format("pass-0000-{0:D8}.txt", chunkCount));
+                WriteSortedUniqueChunk(buffer, chunkPath);
+                buffer.Clear();
+                chunkCount++;
+            }
+            if (chunkCount == 0) {
+                File.WriteAllText(outputPath, string.Empty, Utf8NoBom);
+                return;
+            }
+            int pass = 0;
+            while (chunkCount > 1) {
+                int nextCount = 0;
+                for (int index = 0; index < chunkCount; index += MergeFanIn) {
+                    int groupSize = Math.Min(MergeFanIn, chunkCount - index);
+                    string destination = Path.Combine(sortRoot, string.Format("pass-{0:D4}-{1:D8}.txt", pass + 1, nextCount));
+                    if (groupSize == 1) {
+                        string single = Path.Combine(sortRoot, string.Format("pass-{0:D4}-{1:D8}.txt", pass, index));
+                        File.Move(single, destination);
+                    } else {
+                        List<string> group = new List<string>(groupSize);
+                        for (int g = 0; g < groupSize; g++) {
+                            group.Add(Path.Combine(sortRoot, string.Format("pass-{0:D4}-{1:D8}.txt", pass, index + g)));
+                        }
+                        MergeSortedFileGroup(group, destination);
+                        for (int g = 0; g < group.Count; g++) {
+                            if (File.Exists(group[g])) File.Delete(group[g]);
+                        }
+                    }
+                    nextCount++;
+                }
+                pass++;
+                chunkCount = nextCount;
+            }
+            string finalChunk = Path.Combine(sortRoot, string.Format("pass-{0:D4}-00000000.txt", pass));
+            if (File.Exists(outputPath)) {
+                File.Delete(outputPath);
+            }
+            File.Move(finalChunk, outputPath);
+        } finally {
+            if (Directory.Exists(sortRoot)) {
+                try { Directory.Delete(sortRoot, true); } catch { }
+            }
+        }
+    }
+
+    public static OscarArchiveCompareResult CompareSortedFiles(string candidatePath, string catalogPath) {
+        OscarArchiveCompareResult result = new OscarArchiveCompareResult();
+        StreamReader candidates = null;
+        StreamReader catalog = null;
+        try {
+            candidates = new StreamReader(candidatePath, Utf8NoBom, true, IoBufferBytes);
+            catalog = new StreamReader(catalogPath, Utf8NoBom, true, IoBufferBytes);
+            string candidate = candidates.ReadLine();
+            string registered = catalog.ReadLine();
+            while (candidate != null) {
+                while (registered != null && StringComparer.Ordinal.Compare(registered, candidate) < 0) {
+                    registered = catalog.ReadLine();
+                }
+                if (registered == null || StringComparer.Ordinal.Compare(registered, candidate) > 0) {
+                    result.AddUnregistered(candidate);
+                }
+                candidate = candidates.ReadLine();
+            }
+        } finally {
+            if (catalog != null) catalog.Dispose();
+            if (candidates != null) candidates.Dispose();
+        }
+        return result;
+    }
+}
+'@
+}
+
 function Write-ArchiveAuditSortedChunk(
     [Collections.Generic.List[string]]$Lines,
     [string]$Path
 ) {
-    [void]$Lines.Sort([StringComparer]::Ordinal)
-    $writer = [IO.StreamWriter]::new($Path, $false, $Utf8NoBom)
-    try {
-        $previous = $null
-        $hasPrevious = $false
-        foreach ($line in $Lines) {
-            if (-not $hasPrevious -or -not [StringComparer]::Ordinal.Equals($previous, $line)) {
-                $writer.WriteLine($line)
-                $previous = $line
-                $hasPrevious = $true
-            }
-        }
-    } finally { $writer.Dispose() }
+    Initialize-ArchiveFsWalker
+    [OscarArchiveFsWalker]::WriteSortedUniqueChunk($Lines, $Path)
 }
 
 function Merge-ArchiveAuditSortedFiles(
@@ -1408,49 +1805,8 @@ function Merge-ArchiveAuditSortedFiles(
     [string]$RightPath,
     [string]$DestinationPath
 ) {
-    $left = $null
-    $right = $null
-    $writer = $null
-    try {
-        $left = [IO.StreamReader]::new($LeftPath, $Utf8NoBom, $true, 65536)
-        $right = [IO.StreamReader]::new($RightPath, $Utf8NoBom, $true, 65536)
-        $writer = [IO.StreamWriter]::new($DestinationPath, $false, $Utf8NoBom, 65536)
-        $leftLine = $left.ReadLine()
-        $rightLine = $right.ReadLine()
-        $previous = $null
-        $hasPrevious = $false
-        while ($null -ne $leftLine -or $null -ne $rightLine) {
-            if ($null -eq $rightLine) {
-                $selected = $leftLine
-                $leftLine = $left.ReadLine()
-            } elseif ($null -eq $leftLine) {
-                $selected = $rightLine
-                $rightLine = $right.ReadLine()
-            } else {
-                $comparison = [StringComparer]::Ordinal.Compare($leftLine, $rightLine)
-                if ($comparison -lt 0) {
-                    $selected = $leftLine
-                    $leftLine = $left.ReadLine()
-                } elseif ($comparison -gt 0) {
-                    $selected = $rightLine
-                    $rightLine = $right.ReadLine()
-                } else {
-                    $selected = $leftLine
-                    $leftLine = $left.ReadLine()
-                    $rightLine = $right.ReadLine()
-                }
-            }
-            if (-not $hasPrevious -or -not [StringComparer]::Ordinal.Equals($previous, $selected)) {
-                $writer.WriteLine($selected)
-                $previous = $selected
-                $hasPrevious = $true
-            }
-        }
-    } finally {
-        if ($writer) { $writer.Dispose() }
-        if ($right) { $right.Dispose() }
-        if ($left) { $left.Dispose() }
-    }
+    Initialize-ArchiveFsWalker
+    [OscarArchiveFsWalker]::MergeSortedFiles($LeftPath, $RightPath, $DestinationPath)
 }
 
 function ConvertTo-ArchiveAuditSortedUniqueFile(
@@ -1461,104 +1817,31 @@ function ConvertTo-ArchiveAuditSortedUniqueFile(
     if ($ChunkLineLimit -lt 1 -or $ChunkLineLimit -gt 65536) {
         Fail 'Archive audit sort chunk size must be between 1 and 65536 lines.'
     }
-    $sortRoot = Join-Path (Split-Path -Parent $OutputPath) ('sort-' + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $sortRoot | Out-Null
-    $reader = $null
-    try {
-        $buffer = New-Object 'Collections.Generic.List[string]'
-        $chunkCount = 0
-        $reader = [IO.StreamReader]::new($InputPath, $Utf8NoBom, $true, 65536)
-        while (($line = $reader.ReadLine()) -ne $null) {
-            if ($line.Length -eq 0) { continue }
-            $buffer.Add($line)
-            if ($buffer.Count -ge $ChunkLineLimit) {
-                $chunk = Join-Path $sortRoot ('pass-0000-{0:D8}.txt' -f $chunkCount)
-                Write-ArchiveAuditSortedChunk $buffer $chunk
-                $buffer.Clear()
-                $chunkCount++
-            }
-        }
-        if ($buffer.Count -ne 0) {
-            $chunk = Join-Path $sortRoot ('pass-0000-{0:D8}.txt' -f $chunkCount)
-            Write-ArchiveAuditSortedChunk $buffer $chunk
-            $buffer.Clear()
-            $chunkCount++
-        }
-        $reader.Dispose()
-        $reader = $null
-
-        if ($chunkCount -eq 0) {
-            [IO.File]::WriteAllText($OutputPath, '', $Utf8NoBom)
-            return
-        }
-
-        $pass = 0
-        while ($chunkCount -gt 1) {
-            $nextCount = 0
-            for ($index = 0; $index -lt $chunkCount; $index += 2) {
-                $left = Join-Path $sortRoot ('pass-{0:D4}-{1:D8}.txt' -f $pass, $index)
-                $destination = Join-Path $sortRoot ('pass-{0:D4}-{1:D8}.txt' -f ($pass + 1), $nextCount)
-                if (($index + 1) -lt $chunkCount) {
-                    $right = Join-Path $sortRoot ('pass-{0:D4}-{1:D8}.txt' -f $pass, ($index + 1))
-                    Merge-ArchiveAuditSortedFiles $left $right $destination
-                    Remove-Item -LiteralPath $right -Force
-                } else {
-                    [IO.File]::Move($left, $destination)
-                }
-                if (Test-Path -LiteralPath $left) { Remove-Item -LiteralPath $left -Force }
-                $nextCount++
-            }
-            $pass++
-            $chunkCount = $nextCount
-        }
-
-        $finalChunk = Join-Path $sortRoot ('pass-{0:D4}-00000000.txt' -f $pass)
-        if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath -Force }
-        [IO.File]::Move($finalChunk, $OutputPath)
-    } finally {
-        if ($reader) { $reader.Dispose() }
-        if (Test-Path -LiteralPath $sortRoot) {
-            Remove-Item -LiteralPath $sortRoot -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
+    Initialize-ArchiveFsWalker
+    [OscarArchiveFsWalker]::SortUniqueFileExternal($InputPath, $OutputPath, $ChunkLineLimit)
 }
 
 function Write-RegisteredArchivePaths([string]$Path) {
     $sql = "SELECT relative_path FROM oscar_archive_object WHERE state IN ('ACTIVE','DELETING') ORDER BY relative_path;"
     Write-PsqlLinesToFile $sql $Path
-    foreach ($relative in [IO.File]::ReadLines($Path)) {
-        if (-not (Test-ArchiveObjectPath $relative)) {
-            Fail "Catalog contains an object path outside the approved archive layout: $relative"
-        }
+    Initialize-ArchiveFsWalker
+    $invalidPath = [OscarArchiveFsWalker]::FindFirstInvalidCatalogPath($Path)
+    if ($null -ne $invalidPath) {
+        Fail "Catalog contains an object path outside the approved archive layout: $invalidPath"
     }
 }
 
 function Compare-ArchiveAuditSortedFiles([string]$CandidatePath, [string]$CatalogPath) {
-    $candidates = $null
-    $catalog = $null
-    $failures = 0
-    try {
-        $candidates = [IO.StreamReader]::new($CandidatePath, $Utf8NoBom, $true, 65536)
-        $catalog = [IO.StreamReader]::new($CatalogPath, $Utf8NoBom, $true, 65536)
-        $candidate = $candidates.ReadLine()
-        $registered = $catalog.ReadLine()
-        while ($null -ne $candidate) {
-            while ($null -ne $registered -and
-                [StringComparer]::Ordinal.Compare($registered, $candidate) -lt 0) {
-                $registered = $catalog.ReadLine()
-            }
-            if ($null -eq $registered -or
-                [StringComparer]::Ordinal.Compare($registered, $candidate) -gt 0) {
-                Write-Error "Unregistered archive object: $candidate" -ErrorAction Continue
-                $failures++
-            }
-            $candidate = $candidates.ReadLine()
-        }
-    } finally {
-        if ($catalog) { $catalog.Dispose() }
-        if ($candidates) { $candidates.Dispose() }
+    Initialize-ArchiveFsWalker
+    $result = [OscarArchiveFsWalker]::CompareSortedFiles($CandidatePath, $CatalogPath)
+    foreach ($candidate in $result.UnregisteredPaths) {
+        Write-Error "Unregistered archive object: $candidate" -ErrorAction Continue
     }
-    return $failures
+    if ($result.Failures -gt $result.UnregisteredPaths.Count) {
+        $omitted = $result.Failures - $result.UnregisteredPaths.Count
+        Write-Error "Additional unregistered archive object(s) omitted: $omitted (total unregistered: $($result.Failures))" -ErrorAction Continue
+    }
+    return [int]$result.Failures
 }
 
 function Test-ArchiveFilesystemRegistration([switch]$RejectPartials) {
@@ -1567,7 +1850,6 @@ function Test-ArchiveFilesystemRegistration([switch]$RejectPartials) {
     $root = [IO.Path]::GetFullPath($ArchiveDirectory).TrimEnd('\', '/')
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('oscar-archive-audit-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $scratch | Out-Null
-    $candidateWriter = $null
     try {
         if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { Protect-PrivateDirectory $scratch }
         $catalogFirstRaw = Join-Path $scratch 'catalog-first.raw'
@@ -1579,86 +1861,24 @@ function Test-ArchiveFilesystemRegistration([switch]$RejectPartials) {
         $candidateSorted = Join-Path $scratch 'candidates.sorted'
         Write-RegisteredArchivePaths $catalogFirstRaw
 
-        $candidateWriter = [IO.StreamWriter]::new($candidateRaw, $false, $Utf8NoBom, 65536)
-        $pending = New-Object System.Collections.Generic.Stack[string]
-        $pending.Push($root)
-        $failures = 0
-        $freshPartials = 0
-        while ($pending.Count -gt 0) {
-            $directory = $pending.Pop()
-            $entries = [IO.Directory]::EnumerateFileSystemEntries($directory).GetEnumerator()
-            try {
-                while ($entries.MoveNext()) {
-                    $item = Get-Item -LiteralPath ([string]$entries.Current) -Force
-                    $relative = $item.FullName.Substring($root.Length).TrimStart('\', '/').Replace('\', '/')
-                    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        Write-Error "Unsafe reparse-point archive entry: $relative" -ErrorAction Continue
-                        $failures++
-                        continue
-                    }
-                    # The administrator-owned root identity is host metadata, not an
-                    # archive object. The command dispatcher authenticates it before
-                    # every live archive operation; only its exact root-level name is
-                    # exempt from the intentionally narrower object-path grammar.
-                    if ($relative -ceq '.oscar-storage-root') {
-                        if ($item.PSIsContainer -or $item -isnot [IO.FileInfo]) {
-                            Write-Error "Archive root identity marker is not a regular file: $relative" -ErrorAction Continue
-                            $failures++
-                        }
-                        continue
-                    }
-                    if (-not (Test-RelativeObjectPath $relative)) {
-                        Write-Error "Unsafe archive filesystem path: $relative" -ErrorAction Continue
-                        $failures++
-                        continue
-                    }
-                    $validDirectory = $relative -ceq 'datasets' -or $relative -ceq 'datasets/observations' -or
-                        $relative -cmatch '^datasets/observations/date=[0-9]{4}-[0-9]{2}-[0-9]{2}$' -or
-                        $relative -cmatch '^datasets/observations/date=[0-9]{4}-[0-9]{2}-[0-9]{2}/profile=[A-Za-z0-9_-]+$'
-                    $validObject = Test-ArchiveObjectPath $relative
-                    $validPartial = $relative -cmatch '^datasets/observations/date=[0-9]{4}-[0-9]{2}-[0-9]{2}/profile=[A-Za-z0-9_-]+/generation-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.(?:parquet|schemas\.json\.gz|manifest\.json)\.partial.*$'
-                    if ($item.Name.IndexOf('.partial', [StringComparison]::Ordinal) -ge 0) {
-                        if (-not $validPartial) {
-                            Write-Error "Archive partial is outside the approved generation-object layout: $relative" -ErrorAction Continue
-                            $failures++
-                            continue
-                        }
-                        if ($RejectPartials) {
-                            Write-Error "Archive partial exists while writers are quiesced: $relative" -ErrorAction Continue
-                            $failures++
-                        } elseif (([DateTime]::UtcNow - $item.LastWriteTimeUtc).TotalSeconds -ge 7200) {
-                            Write-Error "Stale archive partial (at least two hours old): $relative" -ErrorAction Continue
-                            $failures++
-                        } else {
-                            Write-Warning "Archive partial is still within the two-hour in-progress window: $relative"
-                            $freshPartials++
-                        }
-                        continue
-                    }
-                    if ($item.PSIsContainer) {
-                        if (-not $validDirectory) {
-                            Write-Error "Archive directory is outside the approved datasets layout: $relative" -ErrorAction Continue
-                            $failures++
-                        }
-                        $pending.Push($item.FullName)
-                    } elseif ($item -is [IO.FileInfo]) {
-                        if (-not $validObject) {
-                            Write-Error "Archive file is outside the approved generation-object layout: $relative" -ErrorAction Continue
-                            $failures++
-                        } else {
-                            $candidateWriter.WriteLine($relative)
-                        }
-                    } else {
-                        Write-Error "Unsafe non-regular archive entry: $relative" -ErrorAction Continue
-                        $failures++
-                    }
-                }
-            } finally {
-                if ($entries -is [IDisposable]) { $entries.Dispose() }
-            }
+        Initialize-ArchiveFsWalker
+        $walkResult = [OscarArchiveFsWalker]::WalkArchiveTree($root, $candidateRaw, [bool]$RejectPartials)
+        $failures = [long]$walkResult.Failures
+        $freshPartials = [long]$walkResult.FreshPartials
+        foreach ($walkError in $walkResult.Errors) {
+            Write-Error $walkError -ErrorAction Continue
         }
-        $candidateWriter.Dispose()
-        $candidateWriter = $null
+        if ($walkResult.Failures -gt $walkResult.Errors.Count) {
+            $omittedErrors = $walkResult.Failures - $walkResult.Errors.Count
+            Write-Error "Additional archive filesystem error(s) omitted: $omittedErrors (total walk errors: $($walkResult.Failures))" -ErrorAction Continue
+        }
+        foreach ($walkWarning in $walkResult.Warnings) {
+            Write-Warning $walkWarning
+        }
+        if ($walkResult.FreshPartials -gt $walkResult.Warnings.Count) {
+            $omittedWarnings = $walkResult.FreshPartials - $walkResult.Warnings.Count
+            Write-Warning "Additional recent archive partial warning(s) omitted: $omittedWarnings (total recent partials: $($walkResult.FreshPartials))"
+        }
 
         # Merge a second catalog read so a generation activated during the scan is
         # not reported as an orphan merely because publication and catalog commit race.
@@ -1671,7 +1891,6 @@ function Test-ArchiveFilesystemRegistration([switch]$RejectPartials) {
         if ($failures -ne 0) { Fail "$failures archive filesystem reconciliation failure(s); no files were changed" }
         if ($freshPartials -ne 0) { Write-Host "$freshPartials recent archive partial(s) reported but not treated as stale." }
     } finally {
-        if ($candidateWriter) { $candidateWriter.Dispose() }
         if (Test-Path -LiteralPath $scratch) {
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -2637,7 +2856,7 @@ function Confirm-DailyJournalBackup([string]$Id, [string]$Root, [string]$Image, 
         if ($resumeOscar) { Invoke-Compose @('stop', 'oscar') }
         $validation = 'exec sh /validate-storage-archive.sh oscar-state /oscar-state.tar.gz'
         Invoke-DockerShellInput $validation @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--tmpfs', $ValidatorScratchTmpfs, '--env', 'TMPDIR=/tmp', '--workdir', '/', '--user', '0', '--entrypoint', 'sh', '--volume', "$(Join-Path $Root 'oscar-state.tar.gz'):/oscar-state.tar.gz:ro", '--volume', "$(Join-Path $ScriptRoot 'validate-storage-archive.sh'):/validate-storage-archive.sh:ro", $Image, '-seu')
-        $extract = 'umask 077; tar --no-same-owner -C /snapshot -xzf /oscar-state.tar.gz; find /snapshot -type d -exec chmod 0700 {} +; find /snapshot -type f -exec chmod 0600 {} +; chown -R 10001:10001 /snapshot'
+        $extract = 'umask 077; gz_dec="gzip -dc"; if command -v pigz >/dev/null 2>&1; then gz_dec="pigz -dc"; fi; tar --no-same-owner -C /snapshot -I "$gz_dec" -xf /oscar-state.tar.gz --exclude=./files/videos --exclude=files/videos --exclude=./subsystem-health --exclude=subsystem-health --exclude=./extensions --exclude=extensions --exclude=./files/cargo-uff --exclude=files/cargo-uff; find /snapshot -type d -exec chmod 0700 {} +; find /snapshot -type f -exec chmod 0600 {} +; chown -R 10001:10001 /snapshot'
         Invoke-DockerShellInput $extract @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--security-opt', 'no-new-privileges', '--workdir', '/', '--user', '0', '--entrypoint', 'sh', '--volume', "$(Join-Path $Root 'oscar-state.tar.gz'):/oscar-state.tar.gz:ro", '--volume', "${snapshotVolume}:/snapshot", $Image, '-seu')
         Invoke-External 'docker' @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--tmpfs', '/tmp:rw,noexec,nosuid,nodev', '--user', '10001:10001', '--entrypoint', 'java', '--volume', 'oscar_oscar_state:/var/lib/oscar', '--volume', "${snapshotVolume}:/verified-snapshot:ro", $Image, '-cp', '/opt/oscar/lib/*', 'com.botts.impl.service.dailyfile.DailyFileBackupConfirmationCli', '/var/lib/oscar', '/verified-snapshot', $Id, $OscarStateSha256)
     } finally {
@@ -2679,7 +2898,7 @@ function New-Backup {
     $postgresImage = Get-PostgresImage
     Assert-LocalImage $image
     Assert-LocalImage $postgresImage
-    Invoke-SingleBackupRecoveryCleanup
+    Invoke-SingleBackupRecoveryCleanup -AllowPriorReleaseCurrent
     $timestamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
     $randomBytes = New-Object byte[] 4
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -2727,10 +2946,31 @@ for entry in lib web rules models documentation trusted_certificates config logb
         echo "Reserved OSCAR image-owned state path is not the expected symlink: $entry" >&2; exit 1
     fi
 done
-tar --hard-dereference --exclude='./archive' --exclude='./backups' --exclude='./duckdb-tmp' --exclude='./lib' --exclude='./web' --exclude='./rules' --exclude='./models' --exclude='./documentation' --exclude='./trusted_certificates' --exclude='./config' --exclude='./logback.xml' --exclude='./.cache' --exclude='./.javacpp' -C /state -I 'gzip -1' -cf /output.tar.gz .
+gz_comp='gzip -1'
+if command -v pigz >/dev/null 2>&1; then
+    procs=$(nproc 2>/dev/null || echo 1)
+    case "$procs" in ''|*[!0-9]*) procs=1 ;; esac
+    if [ "$procs" -lt 1 ]; then procs=1; elif [ "$procs" -gt 8 ]; then procs=8; fi
+    if [ -d /state/files/videos/retained-media ] && [ "$(find /state/files/videos/retained-media -type f -name '*.jpg' 2>/dev/null | head -n 64 | wc -l | tr -d '[:space:]')" -ge 64 ]; then
+        gz_comp="pigz -0 -p $procs"
+    else
+        gz_comp="pigz -1 -p $procs"
+    fi
+fi
+tar --hard-dereference --exclude='./archive' --exclude='./backups' --exclude='./duckdb-tmp' --exclude='./lib' --exclude='./web' --exclude='./rules' --exclude='./models' --exclude='./documentation' --exclude='./trusted_certificates' --exclude='./config' --exclude='./logback.xml' --exclude='./.cache' --exclude='./.javacpp' -C /state -I "$gz_comp" -cf /output.tar.gz .
 '@
         Invoke-DockerShellInput $stateArchive @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--entrypoint', 'sh', '--volume', 'oscar_oscar_state:/state:ro', '--volume', "$(Join-Path $work 'oscar-state.tar.gz'):/output.tar.gz", $image, '-seu')
-        Invoke-DockerShellInput "tar --hard-dereference --exclude='./.oscar-storage-root' -C /archive -I 'gzip -1' -cf /output.tar.gz ." @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--entrypoint', 'sh', '--volume', "${ArchiveDirectory}:/archive:ro", '--volume', "$(Join-Path $work 'archive.tar.gz'):/output.tar.gz", $image, '-seu')
+        $coldArchive = @'
+gz_comp='gzip -1'
+if command -v pigz >/dev/null 2>&1; then
+    procs=$(nproc 2>/dev/null || echo 1)
+    case "$procs" in ''|*[!0-9]*) procs=1 ;; esac
+    if [ "$procs" -lt 1 ]; then procs=1; elif [ "$procs" -gt 8 ]; then procs=8; fi
+    gz_comp="pigz -0 -p $procs"
+fi
+tar --hard-dereference --exclude='./.oscar-storage-root' -C /archive -I "$gz_comp" -cf /output.tar.gz .
+'@
+        Invoke-DockerShellInput $coldArchive @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--entrypoint', 'sh', '--volume', "${ArchiveDirectory}:/archive:ro", '--volume', "$(Join-Path $work 'archive.tar.gz'):/output.tar.gz", $image, '-seu')
 
     $encryptedSecrets = Join-Path $work 'deployment-secrets.tar.gz.enc'
     [IO.File]::WriteAllBytes($encryptedSecrets, [byte[]]@())
@@ -2864,7 +3104,7 @@ function Confirm-PostgresBaseBackup([string]$Root, [string]$PostgresImage) {
     Invoke-External 'docker' @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--cap-add', 'DAC_READ_SEARCH', '--security-opt', 'no-new-privileges', '--workdir', '/', '--user', '0:0', '--entrypoint', 'pg_verifybackup', '--volume', "$(Join-Path $Root 'postgres'):/backup:ro", $PostgresImage, '/backup')
 }
 
-function Read-ValidatedBackupEpoch([string]$Root, [string]$Id) {
+function Read-ValidatedBackupEpoch([string]$Root, [string]$Id, [switch]$AllowPriorRelease) {
     $epochPath = Resolve-ConfinedStorageFile $Root 'epoch.json'
     $epochRaw = [IO.File]::ReadAllText($epochPath)
     if (@([IO.File]::ReadAllLines($epochPath)).Count -ne 12) {
@@ -2887,7 +3127,20 @@ function Read-ValidatedBackupEpoch([string]$Root, [string]$Id) {
         [string]$epoch.backupId -cne $Id -or [string]$epoch.state -cne 'CREATED') {
         Fail 'Backup epoch identity, schema version, or creation state does not match this recovery-point directory.'
     }
-    if ([string]$epoch.oscarVersion -cne $RequiredReleaseVersion) { Fail "Backup epoch must identify OSCAR $RequiredReleaseVersion." }
+    $epochVersion = [string]$epoch.oscarVersion
+    if ($AllowPriorRelease) {
+        if ($epochVersion -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?$') {
+            Fail 'Backup epoch OSCAR version is invalid.'
+        }
+        if ($epochVersion -ceq $RequiredReleaseVersion) {
+            Fail "Backup epoch identifies the current OSCAR release ($RequiredReleaseVersion) rather than a prior release."
+        }
+        if ($epochRaw -cnotmatch '(?m)^\s*"createdAt"\s*:\s*"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",?\r?$') {
+            Fail 'Backup epoch creation time is invalid.'
+        }
+    } else {
+        if ($epochVersion -cne $RequiredReleaseVersion) { Fail "Backup epoch must identify OSCAR $RequiredReleaseVersion." }
+    }
     if ([string]$epoch.postgresLsn -notmatch '^[0-9A-F]+/[0-9A-F]+$') { Fail 'Backup epoch PostgreSQL LSN is invalid.' }
     return [pscustomobject]@{ Epoch = $epoch; Raw = $epochRaw; SchemaVersion = $schemaVersion }
 }
@@ -3006,7 +3259,102 @@ function Confirm-Backup(
     }
 }
 
+function Confirm-PriorReleaseSchemaV2Backup([string]$Id, [string]$Root) {
+    Assert-Administrator; Assert-Configured; Assert-BackupKey
+    if (-not (Test-BackupId $Id)) { Fail 'A valid backup ID is required.' }
+    $expectedFinal = [IO.Path]::GetFullPath((Join-Path $BackupDirectory $Id))
+    $expectedDeleting = [IO.Path]::GetFullPath((Join-Path $BackupDirectory ".deleting-$Id"))
+    $resolvedRoot = [IO.Path]::GetFullPath($Root)
+    if ($resolvedRoot -cne $expectedFinal -and $resolvedRoot -cne $expectedDeleting) {
+        Fail 'Prior-release verification root is not a confined final or read-only deletion snapshot path.'
+    }
+    $expectedName = [IO.Path]::GetFileName($resolvedRoot)
+    Assert-SafeBackupCleanupDirectory $resolvedRoot $expectedName 'prior-release backup snapshot'
+    Assert-NoReparseComponents $resolvedRoot
+    $checksumFile = Resolve-ConfinedStorageFile $resolvedRoot 'SHA256SUMS'
+    if ((Get-Item -LiteralPath $checksumFile -Force).Length -le 0) { Fail "Backup is incomplete: $resolvedRoot" }
+    $image = Get-OscarImage
+    Assert-LocalImage $image
+    Confirm-ChecksumHmac $resolvedRoot $image
+
+    $manifestPaths = New-Object System.Collections.Generic.List[string]
+    $oscarStateSha256 = $null
+    $epochExpectedSha256 = $null
+    $imageInventoryExpectedSha256 = $null
+    $requiredPayloadCounts = @{
+        'archive.tar.gz' = 0; 'archive-generation-ids.txt' = 0; 'deployment-secrets.tar.gz.enc' = 0; 'epoch.json' = 0
+        'image-inventory.txt' = 0; 'oscar-state.tar.gz' = 0; 'release-config.tar.gz' = 0
+    }
+    foreach ($line in [IO.File]::ReadAllLines($checksumFile)) {
+        if ($line -cnotmatch '^([0-9a-f]{64})  \./(.+)$') { Fail "Invalid checksum entry: $line" }
+        $entryHash = $Matches[1]
+        $entryPath = $Matches[2]
+        if (-not (Test-RelativeObjectPath $entryPath)) { Fail "Unsafe backup checksum path: $entryPath" }
+        $manifestPaths.Add($entryPath)
+        if ($entryPath -ceq 'oscar-state.tar.gz') { $oscarStateSha256 = $entryHash }
+        elseif ($entryPath -ceq 'epoch.json') { $epochExpectedSha256 = $entryHash }
+        elseif ($entryPath -ceq 'image-inventory.txt') { $imageInventoryExpectedSha256 = $entryHash }
+        if ($requiredPayloadCounts.ContainsKey($entryPath)) { $requiredPayloadCounts[$entryPath]++ }
+    }
+    foreach ($payload in $requiredPayloadCounts.Keys) {
+        if ($requiredPayloadCounts[$payload] -ne 1) {
+            Fail "Authenticated prior-release checksum manifest must contain $payload exactly once."
+        }
+    }
+    if (($manifestPaths -ccontains 'wal-archive.tar.gz') -or (Test-Path -LiteralPath (Join-Path $resolvedRoot 'wal-archive.tar.gz'))) {
+        Fail 'Prior-release schema-version-2 backups must not contain wal-archive.tar.gz.'
+    }
+    Confirm-BackupManifestInventory $resolvedRoot $manifestPaths.ToArray()
+
+    $epochPath = Resolve-ConfinedStorageFile $resolvedRoot 'epoch.json'
+    $actualEpochSha256 = (Get-FileHash -LiteralPath $epochPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualEpochSha256 -cne $epochExpectedSha256) { Fail 'Prior-release backup epoch checksum mismatch.' }
+
+    $inventoryPath = Resolve-ConfinedStorageFile $resolvedRoot 'image-inventory.txt'
+    $actualInventorySha256 = (Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualInventorySha256 -cne $imageInventoryExpectedSha256) { Fail 'Prior-release backup image-inventory checksum mismatch.' }
+
+    $epochInfo = Read-ValidatedBackupEpoch $resolvedRoot $Id -AllowPriorRelease
+    if ([int]$epochInfo.SchemaVersion -ne 2) {
+        Fail 'Prior-release handover requires an authenticated schema-version-2 recovery point.'
+    }
+    $priorVersion = [string]$epochInfo.Epoch.oscarVersion
+    [void](Read-ImageInventory $resolvedRoot $priorVersion)
+    Confirm-BackupAcceptanceSidecars $resolvedRoot $Id $oscarStateSha256 $image
+    return $priorVersion
+}
+
 function Get-BackupCleanupDisposition([string]$Id, [string]$Root) {
+    $epochCandidatePath = Join-Path $Root 'epoch.json'
+    if ((Test-Path -LiteralPath $epochCandidatePath -PathType Leaf) -and
+        (((Get-Item -LiteralPath $epochCandidatePath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
+        $candidateVersion = $null
+        try {
+            $candidateEpoch = [IO.File]::ReadAllText($epochCandidatePath) | ConvertFrom-Json
+            if ($null -ne $candidateEpoch -and $null -ne $candidateEpoch.PSObject.Properties['oscarVersion']) {
+                $candidateVersion = [string]$candidateEpoch.oscarVersion
+            }
+        } catch {
+            $candidateVersion = $null
+        }
+        if (-not [string]::IsNullOrEmpty($candidateVersion) -and
+            $candidateVersion -cmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?$' -and
+            $candidateVersion -cne $RequiredReleaseVersion) {
+            try {
+                $priorVersion = Confirm-PriorReleaseSchemaV2Backup $Id $Root
+                return [pscustomobject]@{
+                    State = 'PriorRelease'
+                    Version = $priorVersion
+                    Reason = "authenticated prior-release ($priorVersion) schema-version-2 recovery point"
+                }
+            } catch {
+                return [pscustomobject]@{
+                    State = 'Preserve'
+                    Reason = "incomplete or unauthenticated prior-release core: $($_.Exception.Message)"
+                }
+            }
+        }
+    }
     try {
         $null = Confirm-Backup $Id -ReadOnly -RootOverride $Root -WarningAction SilentlyContinue
     } catch {
@@ -3101,13 +3449,37 @@ function Remove-BackupAcceptanceTemporaries([string]$Root, [string]$ExpectedName
 }
 
 function Invoke-SingleBackupRecoveryCleanup {
+    param(
+        [switch]$AllowPriorReleaseCurrent
+    )
     Assert-BackupModeEnabled
     Assert-StorageRootIdentity $BackupDirectory 'backup'
     $currentId = Read-CurrentBackupId -AllowMissing
+    $currentIsPriorRelease = $false
+    $currentPriorReleaseVersion = $null
     if ($currentId) {
         $currentRoot = Join-Path $BackupDirectory $currentId
-        Confirm-Backup $currentId -ReadOnly -RequireAcceptance
-        Remove-BackupAcceptanceTemporaries $currentRoot $currentId
+        try {
+            Confirm-Backup $currentId -ReadOnly -RequireAcceptance
+        } catch {
+            $currentConfirmError = $_
+            if ($AllowPriorReleaseCurrent) {
+                $currentDisposition = Get-BackupCleanupDisposition $currentId $currentRoot
+                if ($currentDisposition.State -ceq 'PriorRelease') {
+                    $currentIsPriorRelease = $true
+                    $versionProp = $currentDisposition.PSObject.Properties['Version']
+                    $currentPriorReleaseVersion = if ($null -ne $versionProp -and -not [string]::IsNullOrWhiteSpace([string]$versionProp.Value)) { [string]$versionProp.Value } else { 'unknown' }
+                }
+            }
+            if (-not $currentIsPriorRelease) {
+                throw $currentConfirmError
+            }
+        }
+        if ($currentIsPriorRelease) {
+            Write-Warning "Existing CURRENT snapshot $currentId belongs to prior OSCAR release $currentPriorReleaseVersion; preserving it untouched until the new $RequiredReleaseVersion recovery point commits."
+        } else {
+            Remove-BackupAcceptanceTemporaries $currentRoot $currentId
+        }
     }
 
     $pointerTemps = New-Object System.Collections.Generic.List[object]
@@ -3191,61 +3563,70 @@ function Invoke-SingleBackupRecoveryCleanup {
     foreach ($scratch in $scratchDirectories) {
         Assert-SafeBackupCleanupDirectory $scratch.FullName $scratch.Name 'backup recovery scratch directory'
     }
-    foreach ($candidate in $snapshotCandidates) {
-        if ($deletingSnapshotIds.Contains([string]$candidate.Name) -or
-            $deletingUncommittedV2Ids.Contains([string]$candidate.Name)) {
-            Fail "Both live and deleting snapshots exist for backup $($candidate.Name)."
+    if ($currentId -and ($deletingSnapshotIds.Contains($currentId) -or $deletingUncommittedV2Ids.Contains($currentId))) {
+        Fail 'Refusing cleanup while a deletion tombstone matches CURRENT.'
+    }
+    if (-not $currentIsPriorRelease) {
+        foreach ($candidate in $snapshotCandidates) {
+            if ($deletingSnapshotIds.Contains([string]$candidate.Name) -or
+                $deletingUncommittedV2Ids.Contains([string]$candidate.Name)) {
+                Fail "Both live and deleting snapshots exist for backup $($candidate.Name)."
+            }
         }
-    }
-    foreach ($deleting in $deletingSnapshots) {
-        if ($deletingUncommittedV2Ids.Contains([string]$deleting.Id)) {
-            Fail "Both legacy and uncommitted schema-version-2 deletion tombstones exist for backup $($deleting.Id)."
+        foreach ($deleting in $deletingSnapshots) {
+            if ($deletingUncommittedV2Ids.Contains([string]$deleting.Id)) {
+                Fail "Both legacy and uncommitted schema-version-2 deletion tombstones exist for backup $($deleting.Id)."
+            }
         }
-    }
-    foreach ($deleting in $deletingUncommittedV2Snapshots) {
-        if ($deleting.Id -ceq $currentId) { Fail 'Refusing to delete an uncommitted tombstone whose ID matches CURRENT.' }
-        Assert-SafeBackupCleanupDirectory $deleting.Item.FullName $deleting.Item.Name 'deleting uncommitted schema-version-2 snapshot'
-        Write-Warning "Preserving legacy uncommitted schema-version-2 deletion tombstone for operator review: $($deleting.Item.FullName)"
-    }
-    foreach ($deleting in $deletingSnapshots) {
-        Assert-SafeBackupCleanupDirectory $deleting.Item.FullName $deleting.Item.Name 'deleting backup snapshot'
-        $disposition = Get-BackupCleanupDisposition $deleting.Id $deleting.Item.FullName
-        if ($currentId) {
-            if ($deleting.Id -ceq $currentId) { Fail 'Refusing to delete the authenticated CURRENT backup tombstone.' }
-            if ($disposition.State -ceq 'Accepted') {
-                $deletingSnapshotsToRemove.Add($deleting)
+        foreach ($deleting in $deletingUncommittedV2Snapshots) {
+            if ($deleting.Id -ceq $currentId) { Fail 'Refusing to delete an uncommitted tombstone whose ID matches CURRENT.' }
+            Assert-SafeBackupCleanupDirectory $deleting.Item.FullName $deleting.Item.Name 'deleting uncommitted schema-version-2 snapshot'
+            Write-Warning "Preserving legacy uncommitted schema-version-2 deletion tombstone for operator review: $($deleting.Item.FullName)"
+        }
+        foreach ($deleting in $deletingSnapshots) {
+            Assert-SafeBackupCleanupDirectory $deleting.Item.FullName $deleting.Item.Name 'deleting backup snapshot'
+            $disposition = Get-BackupCleanupDisposition $deleting.Id $deleting.Item.FullName
+            if ($currentId) {
+                if ($deleting.Id -ceq $currentId) { Fail 'Refusing to delete the authenticated CURRENT backup tombstone.' }
+                if ($disposition.State -ceq 'Accepted') {
+                    $deletingSnapshotsToRemove.Add($deleting)
+                } else {
+                    Write-Warning "Preserving backup deletion tombstone for operator review ($($disposition.Reason)): $($deleting.Item.FullName)"
+                }
+                continue
+            }
+            if ($disposition.State -ceq 'Legacy') {
+                $deletingSnapshotsToRestore.Add($deleting)
+            } elseif ($disposition.State -ceq 'Accepted') {
+                $acceptedWithoutCurrent.Add([pscustomobject]@{ Item = $deleting.Item; Id = $deleting.Id; IsTombstone = $true })
             } else {
                 Write-Warning "Preserving backup deletion tombstone for operator review ($($disposition.Reason)): $($deleting.Item.FullName)"
             }
-            continue
         }
-        if ($disposition.State -ceq 'Legacy') {
-            $deletingSnapshotsToRestore.Add($deleting)
-        } elseif ($disposition.State -ceq 'Accepted') {
-            $acceptedWithoutCurrent.Add([pscustomobject]@{ Item = $deleting.Item; Id = $deleting.Id; IsTombstone = $true })
-        } else {
-            Write-Warning "Preserving backup deletion tombstone for operator review ($($disposition.Reason)): $($deleting.Item.FullName)"
-        }
-    }
-    foreach ($candidate in $snapshotCandidates) {
-        Assert-SafeBackupCleanupDirectory $candidate.FullName $candidate.Name 'non-current backup snapshot'
-        $disposition = Get-BackupCleanupDisposition $candidate.Name $candidate.FullName
-        if ($disposition.State -ceq 'Accepted') {
-            if ($currentId) {
-                $snapshotCandidatesToRemove.Add($candidate)
+        foreach ($candidate in $snapshotCandidates) {
+            Assert-SafeBackupCleanupDirectory $candidate.FullName $candidate.Name 'non-current backup snapshot'
+            $disposition = Get-BackupCleanupDisposition $candidate.Name $candidate.FullName
+            if ($disposition.State -ceq 'Accepted') {
+                if ($currentId) {
+                    $snapshotCandidatesToRemove.Add($candidate)
+                } else {
+                    $acceptedWithoutCurrent.Add([pscustomobject]@{ Item = $candidate; Id = $candidate.Name; IsTombstone = $false })
+                }
+            } elseif ($disposition.State -ceq 'Legacy') {
+                Write-Warning "Preserving legacy schema-version-1 recovery point: $($candidate.FullName)"
+            } elseif ($disposition.State -ceq 'PriorRelease') {
+                $priorVerProp = $disposition.PSObject.Properties['Version']
+                $priorVerText = if ($null -ne $priorVerProp -and -not [string]::IsNullOrWhiteSpace([string]$priorVerProp.Value)) { " ($($priorVerProp.Value))" } else { '' }
+                Write-Warning "Preserving authenticated prior-release$priorVerText schema-version-2 recovery point for operator review/archival: $($candidate.FullName)"
             } else {
-                $acceptedWithoutCurrent.Add([pscustomobject]@{ Item = $candidate; Id = $candidate.Name; IsTombstone = $false })
+                Write-Warning "Preserving backup candidate for operator review ($($disposition.Reason)): $($candidate.FullName)"
             }
-        } elseif ($disposition.State -ceq 'Legacy') {
-            Write-Warning "Preserving legacy schema-version-1 recovery point: $($candidate.FullName)"
-        } else {
-            Write-Warning "Preserving backup candidate for operator review ($($disposition.Reason)): $($candidate.FullName)"
         }
-    }
 
-    if (-not $currentId -and $acceptedWithoutCurrent.Count -gt 1) {
-        Write-Warning 'Preserving multiple authenticated accepted schema-version-2 recovery points because CURRENT is missing.'
-        Fail 'Cannot reconstruct CURRENT unambiguously; operator review is required.'
+        if (-not $currentId -and $acceptedWithoutCurrent.Count -gt 1) {
+            Write-Warning 'Preserving multiple authenticated accepted schema-version-2 recovery points because CURRENT is missing.'
+            Fail 'Cannot reconstruct CURRENT unambiguously; operator review is required.'
+        }
     }
 
     foreach ($pointerTemp in $pointerTemps) {
@@ -3255,48 +3636,50 @@ function Invoke-SingleBackupRecoveryCleanup {
     foreach ($scratch in $scratchDirectories) {
         Remove-SafeBackupCleanupDirectory $scratch.FullName $scratch.Name 'backup recovery scratch directory'
     }
-    foreach ($deleting in $deletingSnapshotsToRestore) {
-        if ($null -ne (Read-CurrentBackupId -AllowMissing)) { Fail 'CURRENT appeared during serialized snapshot cleanup.' }
-        $destination = Join-Path $BackupDirectory $deleting.Id
-        if (Test-Path -LiteralPath $destination) { Fail "Refusing to overwrite a restored legacy backup: $destination" }
-        Move-DurableNoReplace $deleting.Item.FullName $destination
-        Sync-DurableMetadata $BackupDirectory
-        Write-Host "Restored authenticated legacy schema-version-1 backup: $($deleting.Id)"
-    }
-    if (-not $currentId) {
-        if ($acceptedWithoutCurrent.Count -eq 1) {
-            $accepted = $acceptedWithoutCurrent[0]
-            Remove-BackupAcceptanceTemporaries $accepted.Item.FullName $accepted.Item.Name
-            if ($accepted.IsTombstone) {
-                $destination = Join-Path $BackupDirectory $accepted.Id
-                if (Test-Path -LiteralPath $destination) { Fail "Refusing to overwrite a live backup while restoring accepted recovery point: $destination" }
-                Move-DurableNoReplace $accepted.Item.FullName $destination
-                Sync-DurableMetadata $BackupDirectory
+    if (-not $currentIsPriorRelease) {
+        foreach ($deleting in $deletingSnapshotsToRestore) {
+            if ($null -ne (Read-CurrentBackupId -AllowMissing)) { Fail 'CURRENT appeared during serialized snapshot cleanup.' }
+            $destination = Join-Path $BackupDirectory $deleting.Id
+            if (Test-Path -LiteralPath $destination) { Fail "Refusing to overwrite a restored legacy backup: $destination" }
+            Move-DurableNoReplace $deleting.Item.FullName $destination
+            Sync-DurableMetadata $BackupDirectory
+            Write-Host "Restored authenticated legacy schema-version-1 backup: $($deleting.Id)"
+        }
+        if (-not $currentId) {
+            if ($acceptedWithoutCurrent.Count -eq 1) {
+                $accepted = $acceptedWithoutCurrent[0]
+                Remove-BackupAcceptanceTemporaries $accepted.Item.FullName $accepted.Item.Name
+                if ($accepted.IsTombstone) {
+                    $destination = Join-Path $BackupDirectory $accepted.Id
+                    if (Test-Path -LiteralPath $destination) { Fail "Refusing to overwrite a live backup while restoring accepted recovery point: $destination" }
+                    Move-DurableNoReplace $accepted.Item.FullName $destination
+                    Sync-DurableMetadata $BackupDirectory
+                }
+                Write-CurrentBackupPointer $accepted.Id (Get-OscarImage)
+                Write-Host "Recovered authenticated CURRENT pointer for accepted schema-version-2 backup: $($accepted.Id)"
             }
-            Write-CurrentBackupPointer $accepted.Id (Get-OscarImage)
-            Write-Host "Recovered authenticated CURRENT pointer for accepted schema-version-2 backup: $($accepted.Id)"
         }
-    }
-    foreach ($deleting in $deletingSnapshotsToRemove) {
-        $observedCurrentId = Read-CurrentBackupId -AllowMissing
-        if (($currentId -and $observedCurrentId -cne $currentId) -or
-            (-not $currentId -and $null -ne $observedCurrentId)) {
-            Fail 'CURRENT changed during serialized snapshot cleanup.'
+        foreach ($deleting in $deletingSnapshotsToRemove) {
+            $observedCurrentId = Read-CurrentBackupId -AllowMissing
+            if (($currentId -and $observedCurrentId -cne $currentId) -or
+                (-not $currentId -and $null -ne $observedCurrentId)) {
+                Fail 'CURRENT changed during serialized snapshot cleanup.'
+            }
+            Remove-SafeBackupCleanupDirectory $deleting.Item.FullName $deleting.Item.Name 'deleting backup snapshot'
         }
-        Remove-SafeBackupCleanupDirectory $deleting.Item.FullName $deleting.Item.Name 'deleting backup snapshot'
-    }
-    foreach ($candidate in $snapshotCandidatesToRemove) {
-        $observedCurrentId = Read-CurrentBackupId -AllowMissing
-        if (($currentId -and $observedCurrentId -cne $currentId) -or
-            (-not $currentId -and $null -ne $observedCurrentId)) {
-            Fail 'CURRENT changed during serialized snapshot cleanup.'
+        foreach ($candidate in $snapshotCandidatesToRemove) {
+            $observedCurrentId = Read-CurrentBackupId -AllowMissing
+            if (($currentId -and $observedCurrentId -cne $currentId) -or
+                (-not $currentId -and $null -ne $observedCurrentId)) {
+                Fail 'CURRENT changed during serialized snapshot cleanup.'
+            }
+            $tombstoneName = ".deleting-$($candidate.Name)"
+            $tombstone = Join-Path $BackupDirectory $tombstoneName
+            Move-DurableNoReplace $candidate.FullName $tombstone
+            Sync-DurableMetadata $BackupDirectory
+            Remove-SafeBackupCleanupDirectory $tombstone $tombstoneName 'deleting backup snapshot'
+            Write-Host "Removed authenticated accepted schema-version-2 non-current backup: $($candidate.Name)"
         }
-        $tombstoneName = ".deleting-$($candidate.Name)"
-        $tombstone = Join-Path $BackupDirectory $tombstoneName
-        Move-DurableNoReplace $candidate.FullName $tombstone
-        Sync-DurableMetadata $BackupDirectory
-        Remove-SafeBackupCleanupDirectory $tombstone $tombstoneName 'deleting backup snapshot'
-        Write-Host "Removed authenticated accepted schema-version-2 non-current backup: $($candidate.Name)"
     }
 }
 
@@ -3658,9 +4041,9 @@ exec /usr/local/bin/oscar-prepare-restore "/var/lib/postgresql/$target_major/doc
         if (-not [UInt64]::TryParse($sourceTimelineText, [ref]$sourceTimeline) -or $sourceTimeline -eq 0) {
             Fail 'PostgreSQL restore preparation did not emit the authenticated source timeline.'
         }
-        $restoreState = 'find /state -mindepth 1 -maxdepth 1 ! -name archive -exec rm -rf -- {} +; tar --no-same-owner --no-overwrite-dir --strip-components=1 -C /state -xzf /restore-state.tar.gz'
+        $restoreState = 'find /state -mindepth 1 -maxdepth 1 ! -name archive -exec rm -rf -- {} +; gz_dec="gzip -dc"; if command -v pigz >/dev/null 2>&1; then gz_dec="pigz -dc"; fi; tar --no-same-owner --no-overwrite-dir --strip-components=1 -C /state -I "$gz_dec" -xf /restore-state.tar.gz'
         Invoke-DockerShellInput $restoreState @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--entrypoint', 'sh', '--volume', 'oscar_oscar_state:/state', '--volume', "$(Join-Path $restoreStage 'oscar-state.tar.gz'):/restore-state.tar.gz:ro", $image, '-seu')
-        $restoreArchive = 'find /archive -mindepth 1 -maxdepth 1 ! -name .oscar-storage-root -exec rm -rf -- {} +; tar --no-same-owner --no-overwrite-dir --strip-components=1 -C /archive -xzf /restore-archive.tar.gz'
+        $restoreArchive = 'find /archive -mindepth 1 -maxdepth 1 ! -name .oscar-storage-root -exec rm -rf -- {} +; gz_dec="gzip -dc"; if command -v pigz >/dev/null 2>&1; then gz_dec="pigz -dc"; fi; tar --no-same-owner --no-overwrite-dir --strip-components=1 -C /archive -I "$gz_dec" -xf /restore-archive.tar.gz'
         Invoke-DockerShellInput $restoreArchive @('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--entrypoint', 'sh', '--volume', "${ArchiveDirectory}:/archive", '--volume', "$(Join-Path $restoreStage 'archive.tar.gz'):/restore-archive.tar.gz:ro", $image, '-seu')
         Assert-StorageRootIdentities -IncludeBackup
         Install-PreparedDeploymentCredentials $restoreTemp $ScriptRoot
