@@ -1119,3 +1119,71 @@ cd /opt/oscar/oscar-4.1.2-mjd948.1 && bash oscar.sh start
 ```
 Then point the usb-backup agent/status, sandbox agent and host-health units back at the 4.1.2-mjd948.1 dir,
 disable `oscar-host-admin-agent.timer` (4.1.2 has no host-admin agent), and run `systemctl daemon-reload`.
+
+## Update to 4.3.5 (ORNL merge, nightly job): live deployment (2026-12-08)
+The live build before this was `/opt/oscar/oscar-4.2.0-mjd948.1` (tag `v4.2.0-mjd948.1`); `main` already
+contained it in every repo. ORNL 4.3.5 (Ramen) upgrades 4.0.0–4.3.4 in place with zero PostgreSQL migrations; this
+brings in 4.3.0–4.3.5 together: hls.js no longer runs its cold bandwidth probe on fast links (instant GOP-seeded live
+video; weak cellular still starts on the low substream) plus a dual-stream ABR camera substream, in-app System
+Update / Academy upgrade hardening, host OS patching runbooks, dark-mode and WCAG AA contrast fixes, per-namespace
+viewer locale packs and seven more UI languages (zh, hi, ar, bn, pt, ru, ur) in the viewer and the admin settings.
+
+- **Pins:** parent `nightly/v4.3.5` (merge of `v4.3.5`; `.github/PULL_REQUEST_TEMPLATE.md` and the submodule
+  pointers conflicted), osh-core `fd50d3885` (merge of ORNL `5532f395a`, clean), modules `3114457c` (merge
+  `2981f67d` of ORNL `f8872aae`, one conflict, plus a translation commit), viewer `970032c6` (merge `43e4522d` of
+  ORNL `4ee14dd5`, five conflicting files, plus a test commit), osh-addons `b0f42ac1`, video-guides `ec23a3f`.
+  None of our changes shrank against ORNL after the merge (MapComponent lost only our popup-rebinding block, which
+  ORNL's delegated handler replaces; our 4 viewer locale keys moved into `ui.json`).
+- **Conflicts resolved:**
+  - parent `PULL_REQUEST_TEMPLATE.md`: our only edit (25 PARQUET_PRIMARY streams, `dailyFile` live-only) is in
+    ORNL's own wording now; took ORNL's.
+  - modules `LaneEndpointSyncTest.java`: both appended a test method; kept both.
+  - viewer `src/locales/{en,el,es,fr}/diagnostics.json`: ORNL split `<lang>.json` into namespace packs; took
+    ORNL's packs and moved our 4 phone keys (`mobilePositionAsOf`, `mobileDoseRate`, `mobileDetectorBattery`,
+    `mobilePhoneBattery`) into `<lang>/ui.json`.
+  - viewer `MapComponent.tsx`: ORNL moved lane popups to semantic links (`buildLanePopupHtml`, one delegated click
+    handler, `/lane-view?name=<lane>`) and a marker render cache; kept that, kept our walker state/titles, and pass
+    our phone readings through a new optional `readingsHtml` of `buildLanePopupHtml`. `MobileDetectorSystem.cy.tsx`
+    covers it (its expected link updated to ORNL's `/lane-view?name=Phone%201`, viewer `970032c6`).
+- **After the merge:** ORNL's i18n tests now require all ten languages in every admin-settings bundle; added the phone
+  lane's strings (lane `PhoneRPMConfig.*`, the phone driver bundle, the forms `oscarMikePhone` label) in zh, hi, ar,
+  bn, pt, ru, ur (modules `3114457c`).
+- **Release:** `oscar-4.3.5-mjd948.1.zip`, SHA-256 `16dd4dd74f646e3f…`.
+- **Checks before the build:** viewer tsc, locales, 558/558 component tests, build; phone contract check OK; release
+  metadata + 4 node tests; gradle modules/osh-core 903 (18 skipped) with the root-only `HostAdminBridgeAndServletTest
+  > rejectsOversized…OnWriteFailure`; PostGIS 167 with the 7 root-only failures plus the 2 knock-ons
+  (`backgroundOperation…`, `readSessionPool…`), which pass alone. All 10 fail identically on a clean ORNL v4.3.5
+  checkout. PostGIS tiered 107/107.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.2.0-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video, Patrol 1 moving) | |
+| stop, snapshot, `oscar.sh upgrade` | healthy on 4.3.5; disk peak 63 % | 5 s + 1 s (105 MB) + 96 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass (routes 29/29) | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded | |
+| rollback: stop, restore, start 4.2.0-mjd948.1 | healthy, new occupancies, 0 ERROR | 6 s + 0 s + 59 s |
+
+**Live:** `/opt/oscar/oscar-4.3.5-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/
+`secrets/`/`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled,
+`OSCAR_GUI_UPDATE=disabled` kept). New version, so no re-tagging. Images pre-built beside live. `config.json`
+saved to `/opt/oscar/snapshots/config.json.pre-v4.3.5-mjd948.1`.
+Outage 08:37:57–08:41:55 UTC (238 s): `oscar.sh stop` 6 s, snapshot `/opt/oscar/snapshots/pre-v4.3.5-mjd948.1`
+20 s (625 MB), `oscar.sh upgrade` 212 s (disk peak 62 %). The upgrade re-pointed the host-admin, host-health,
+sandbox and usb-backup agent/status units itself.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before
+(4 portal lanes online with video; Patrol 1 offline before and after, its site simulator is down);
+`check-event-log-paging`, `check-gateway-routes` 29/29 and `archive verify` pass; 0 "mutable and immutable"; a
+new occupancy recorded at 08:39:58 UTC. The only ERROR lines are Patrol 1's RPM retrying its offline site simulator
+(plus its WebID subscription failing once for the same reason).
+
+**Rollback** (only together with the snapshot; anything recorded on 4.3.5 since 08:42 is lost):
+```bash
+cd /opt/oscar/oscar-4.3.5-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.3.5-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.2.0-mjd948.1 && bash oscar.sh start
+```
+Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.2.0-mjd948.1 dir
+and run `systemctl daemon-reload`.
