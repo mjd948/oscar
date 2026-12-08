@@ -1,6 +1,6 @@
 # OSCAR Architectural Roadmap, Governance & Feature Blueprints
 
-This document provides the engineering roadmap, multi-repository collaboration rules, incorporated release ledger (`v3.10.0`–`v4.2.0`), and forward infrastructure roadmap for **OSCAR** across all 9 `ORNL/*` repositories. It is written for **both human developers and AI coding agents** (`Antigravity` / `Gemini`, `Codex`, `Claude Code`, `Cursor`, `GitHub Copilot`); pair it with [`../AGENTS.md`](../AGENTS.md), [`STORAGE_ARCHITECTURE.md`](STORAGE_ARCHITECTURE.md), and [`REGRESSION_AND_RELEASE_CERTIFICATION.md`](REGRESSION_AND_RELEASE_CERTIFICATION.md).
+This document provides the engineering roadmap, multi-repository collaboration rules, incorporated release ledger (`v3.10.0`–`v4.3.0`), and forward infrastructure roadmap for **OSCAR** across all 9 `ORNL/*` repositories. It is written for **both human developers and AI coding agents** (`Antigravity` / `Gemini`, `Codex`, `Claude Code`, `Cursor`, `GitHub Copilot`); pair it with [`../AGENTS.md`](../AGENTS.md), [`STORAGE_ARCHITECTURE.md`](STORAGE_ARCHITECTURE.md), and [`REGRESSION_AND_RELEASE_CERTIFICATION.md`](REGRESSION_AND_RELEASE_CERTIFICATION.md).
 
 ---
 
@@ -31,6 +31,16 @@ Progress across **Incorporated** and **Planned** work is tracked in two synchron
      - [`ORNL/oscar#162`](https://github.com/ORNL/oscar/issues/162) — **Implemented (`v4.2.0`):** Monte Carlo Poisson ground-truth precision/recall verifier in CI (`MonteCarloSubsystemHealthVerifierTest`) guarding Predictive Subsystem Health sensitivity and preventing false-positive creep (`osh-oakridge-modules#107`)
      - [`ORNL/oscar#177`](https://github.com/ORNL/oscar/issues/177) — **Implemented (`v4.2.0`):** Zero-SSH Admin GUI Parity via detached host-agent bridge (`oscar-host-admin.{sh,ps1}`, `HostAdminBridge`/`HostAdminServlet`, `/health?tab=infrastructure`, zero `docker.sock`) and Visual 20-Rule Threshold Editor (`/extensions?tab=diagnostics`; `oscar#179`, `osh-oakridge-modules#108`, `oscar-viewer#103`)
      - [`ORNL/oscar#178`](https://github.com/ORNL/oscar/issues/178) — **Implemented (`v4.2.0`):** Operator Assessment & Multi-Port Oversight (`/national-view?tab=oversight`, `/users?tab=oversight`, streaming `OPERATOR_ASSESSMENT` report, adjudication provenance, and bulk-adjudication safety guardrails; `osh-oakridge-modules#106`, `oscar-viewer#101`)
+   - [**Milestone `#13` — Incorporated in `v4.3.0 (Ramen)`: Multi-Tenant OSCAR Academy, Shared `:8444` Presence, Accessible `<OverflowTabs>` & Pagination-Scope Hardening**](https://github.com/ORNL/oscar/milestone/13)
+     - [`ORNL/oscar#187`](https://github.com/ORNL/oscar/issues/187) — **Done (`v4.3.0`):** Zero-`docker.sock` Multi-Tenant OSCAR Academy (`oscar-academy-proxy` + `SO_PEERCRED`-guarded `oscar-academy-agent.py` + `oscar academy drain`/`resume`), shared `:8444` sandbox presence awareness, accessible `<OverflowTabs>` across all 8 tabbed views, 4-language translations for all 20 built-in Predictive Maintenance rules, and server-wide pagination-scope & UpSet bulk-adjudication safety hardening (`oscar#189`, `#190`, `#197`, `osh-addons#42`, `osh-oakridge-modules#115`, `#116`, `#117`, `oscar-viewer#108`, `#109`, `oscar-federation-hub#18`, `oscar-regression#88`, `#89`, `#90`)
+   - [**Milestone `#14` — Planned (`v4.3.1`): Long-Term Institutional Maintainability, Mechanical CI Guards, Safe Decomposition & Pluggable i18n/RTL**](https://github.com/ORNL/oscar/milestone/14)
+     - [`ORNL/oscar#193`](https://github.com/ORNL/oscar/issues/193) — Add `ORNL/osh-addons` PR CI + `CODEOWNERS`, cross-repo architectural fitness tests (`tools/validate-architecture-invariants.js`), `shellcheck`/`PSScriptAnalyzer` + CLI parity, and multi-repo Dependabot
+     - [`ORNL/oscar#194`](https://github.com/ORNL/oscar/issues/194) — Add [`docs/MAINTAINER_HANDOVER.md`](MAINTAINER_HANDOVER.md), [`docs/STORAGE_INTERNALS.md`](STORAGE_INTERNALS.md) code map, team `CODEOWNERS` transition guide, and audited `tools/update-version.js` (`--dry-run` / `--include-docs`)
+     - [`ORNL/oscar#191`](https://github.com/ORNL/oscar/issues/191) — Incremental decomposition of `RuntimeExtensionsManager.tsx` into per-domain panels
+     - [`ORNL/oscar#195`](https://github.com/ORNL/oscar/issues/195) — Incremental pure panel decomposition of `UsersAccessManager.tsx` and `HostAdminConsole.tsx`
+     - [`ORNL/oscar#192`](https://github.com/ORNL/oscar/issues/192) — Incremental characterization-tested decomposition of `EventTable.tsx` into pure selection/paging hooks and UI subcomponents
+     - [`ORNL/oscar#196`](https://github.com/ORNL/oscar/issues/196) — Extract the 20 built-in rules from `SubsystemHealthEvaluator.java` into per-rule SPI classes guarded by `MonteCarloSubsystemHealthVerifierTest`
+     - [`ORNL/oscar#198`](https://github.com/ORNL/oscar/issues/198) — Pluggable Locale Registry (`locales/registry.json`), Lazy Per-Locale JSON Packs, `add-locale` Scaffolder & RTL (`dir="rtl"`) Foundation
 2. **`ORNL` GitHub Projects v2 Kanban Board (`OSCAR Platform Roadmap & Release Tracker`):**
    - Synchronized deterministically from repository state via [`../tools/sync-project-board.mjs`](../tools/sync-project-board.mjs):
      ```bash
@@ -337,15 +347,26 @@ All five UI surfaces and three export formats consume the same authenticated dia
 
 ---
 
-### 8.3 Planned (`v4.3.0`) Track — Multi-Tenant OSCAR Academy Remote Onboarding Sandbox & Built-In Session Awareness
+### 8.3 Incorporated (`v4.3.0 Ramen`) Track — Multi-Tenant OSCAR Academy Remote Onboarding Sandbox, Shared `:8444` Presence, `<OverflowTabs>` & Pagination-Scope Hardening
 
-- **Status:** **Planned (`v4.3.0`)** — tracked on **ORNL Project Board `#10`** (`Todo`).
-- **Tracking Milestone & Issue:** [Milestone `#13`](https://github.com/ORNL/oscar/milestone/13) · [`ORNL/oscar#187`](https://github.com/ORNL/oscar/issues/187)
-- **Architectural Split:** Keeps a single unified `oscar-sandbox` curriculum and micro-emulator stack across both built-in site sandboxes (adding lightweight active-session presence awareness while keeping operational servers single-instance by default to protect live radiation monitoring) and an opt-in **OSCAR Academy** standalone/Hub-published multi-session launcher mode spawning a hard-capped pool of short-lived, isolated per-user sandbox containers with automatic TTL reaping and zero `docker.sock` inside operational or trainee containers.
+- **Status:** **Done (`v4.3.0 Ramen`)** — merged & released ([`ORNL/oscar#187`](https://github.com/ORNL/oscar/issues/187), [`ORNL/oscar#197`](https://github.com/ORNL/oscar/pull/197); tracked `Done` on **ORNL Project Board `#10`**).
+- **Tracking Milestone & Issues / PRs:** [Milestone `#13`](https://github.com/ORNL/oscar/milestone/13) · [`ORNL/oscar#187`](https://github.com/ORNL/oscar/issues/187) · [`ORNL/oscar#189`](https://github.com/ORNL/oscar/pull/189) · [`ORNL/oscar#190`](https://github.com/ORNL/oscar/pull/190) · [`ORNL/oscar#197`](https://github.com/ORNL/oscar/pull/197)
+- **Architectural Split:** Keeps a single unified `oscar-sandbox` curriculum and micro-emulator stack across both built-in site sandboxes (adding lightweight active-session presence awareness while keeping operational servers single-instance by default to protect live radiation monitoring) and an opt-in **OSCAR Academy** standalone/Hub-published multi-session launcher mode spawning a hard-capped pool of short-lived, isolated per-user sandbox containers with automatic TTL reaping, `SO_PEERCRED`-guarded `drain`/`resume`, and zero `docker.sock` inside operational or trainee containers.
 
 ---
 
-### 8.4 Tactical Mobility & TAK Interoperability Readiness (Beyond `v4.0.0`)
+### 8.4 Incorporated (`v4.3.0 Ramen` — Milestone `#14`) Track — Long-Term Institutional Maintainability, Mechanical CI Guards, Safe Decomposition & 11-Language Global Support
+
+- **Status:** **Done (`v4.3.0 Ramen`)** — merged & integrated prior to tagging `v4.3.0` ([Milestone `#14`](https://github.com/ORNL/oscar/milestone/14); tracked `Done` on **ORNL Project Board `#10`**).
+- **Tracking Issues & Integrated PRs:** [`ORNL/oscar#191`](https://github.com/ORNL/oscar/issues/191)–[`#196`](https://github.com/ORNL/oscar/issues/196), [`#198`](https://github.com/ORNL/oscar/issues/198), [`#209`](https://github.com/ORNL/oscar/issues/209) · `ORNL/oscar#199`, `#210` · `ORNL/osh-addons#43` · `ORNL/osh-core#15`, `#16` · `ORNL/osh-oakridge-modules#118`, `#127`, `#128`, `#129` · `ORNL/oscar-viewer#110`–`#115` · `ORNL/oscar-federation-hub#19` · `ORNL/oscar-video-guides#23`.
+- **Key Deliverables:**
+  - **Mechanical CI Fitness Guards & Institutional Handover (`#193`, `#194`):** Added `ORNL/osh-addons` PR CI (unit + live PG 19 / PostGIS 3.7 integration), `ArchitectureInvariantsTest.java` (scanning all 602 backend Java files), Viewer `validate-ui-invariants.js` wired into `prebuild`/CI, root `validate-architecture-invariants.js` + `shellcheck -S error`, `CODEOWNERS`, `dependabot.yml`, `docs/MAINTAINER_HANDOVER.md`, `docs/STORAGE_INTERNALS.md`, `docs/ADDING_A_LANGUAGE.md`, and `tools/update-version.js --dry-run --include-docs`.
+  - **Zero-Behavior-Change Modular Decomposition (`#191`, `#192`, `#195`, `#196`):** Extracted all 20 built-in calibrated predictive rules from `SubsystemHealthEvaluator.java` (`4,859 -> 1,564` lines) into 20 standalone SPI rule classes with parity tests; decomposed `RuntimeExtensionsManager.tsx` (`2,599 -> 582`), `UsersAccessManager.tsx` (`2,840 -> 404`), `HostAdminConsole.tsx` (`2,533 -> 489`), and `EventTable.tsx` (`3,898 -> 1,743`) into focused panels/hooks; removed 6 verified dead Viewer source files.
+  - **Pluggable Locale Registry, Built-In RTL & 11-Language In-Software Support (`#198`, `#209`):** Migrated OSCAR Viewer to `src/locales/registry.json` + 6 lazy per-locale JSON packs (`-30%` initial JS bundle, `+3.5 KiB` for 7 added languages), `npm run locale:add`, and built-in RTL (`stylis-plugin-rtl` + CSS logical properties). Expanded 100% of the running software (Viewer, Help/Glossary, 23 Academy labs, 20 diagnostic rules, 40 video guides / 880 caption tracks, Login, SensorHub Admin `AdminI18n` + 48 bundles + 24 in-UI READMEs, Academy proxy, and NMT DTC catalog) to **11 languages** (`en`, `es`, `fr`, `el` [`hasPdfManual: true`] + `zh`, `hi`, `ar` [RTL], `bn`, `pt`, `ru`, `ur` [RTL] [`hasManual: true`, `hasVideoCaptions: true`, `hasPdfManual: false`]).
+
+---
+
+### 8.5 Tactical Mobility & TAK Interoperability Readiness (Beyond `v4.0.0`)
 
 OSCAR `4.0.0`'s storage catalog, spatial bounds, and gateway streaming layer are intentionally structured to support future field-event mobile deployments without breaking `4.0.0+` in-place upgrades:
 

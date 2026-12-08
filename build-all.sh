@@ -10,6 +10,7 @@ command -v node >/dev/null 2>&1 || { printf 'ERROR: Node.js is required to build
 command -v npm >/dev/null 2>&1 || { printf 'ERROR: npm is required to build OSCAR.\n' >&2; exit 1; }
 
 node tools/validate-release-metadata.js
+node tools/validate-architecture-invariants.js
 node --test tools/update-version.test.js tools/collect-release-contributors.test.js tools/build-all-parity.test.js
 
 (
@@ -62,9 +63,11 @@ node --test tools/update-version.test.js tools/collect-release-contributors.test
     --tests com.botts.impl.sensor.aspect.MessageHandlerJournalTest \
     :sensorhub-driver-ffmpeg:test \
     --tests org.sensorhub.impl.sensor.ffmpeg.controls.FileControlPublicationTest \
+    --tests org.sensorhub.impl.sensor.ffmpeg.controls.HLSControlHandlerRegistryTest \
     --tests org.sensorhub.impl.sensor.ffmpeg.MediaMtxSidecarManagerTest \
     --tests org.sensorhub.impl.sensor.ffmpeg.FFMPEGSensorReconnectTest \
     --tests org.sensorhub.impl.sensor.ffmpeg.controls.hls.HlsStreamHandlerTest \
+    --tests org.sensorhub.impl.sensor.ffmpeg.outputs.FileOutputHlsOptionsTest \
     --tests org.sensorhub.impl.sensor.ffmpeg.outputs.FileOutputTimestampNormalizerTest \
     --tests org.sensorhub.mpegts.MpegTsProcessorTranscodeTimingTest \
     :sensorhub-driver-rapiscan:test \

@@ -12,6 +12,7 @@ where npm.cmd >nul 2>&1 || (
 )
 
 node tools\validate-release-metadata.js || exit /b 1
+node tools\validate-architecture-invariants.js || exit /b 1
 node --test tools\update-version.test.js tools\collect-release-contributors.test.js tools\build-all-parity.test.js || exit /b 1
 
 pushd "web\oscar-viewer" || exit /b 1
@@ -28,7 +29,7 @@ call gradlew.bat --no-parallel :osh-core:sensorhub-service-consys:test --tests o
 
 call gradlew.bat --no-parallel :sensorhub-utils-rad:test --tests org.sensorhub.impl.utils.rad.cambio.CambioTempDirectoryTest --tests org.sensorhub.impl.utils.rad.dailyfile.DailyFileAppenderTest --tests org.sensorhub.impl.utils.rad.eml.EmlArchiveAndRuntimeTest --tests org.sensorhub.impl.utils.rad.webid.SpectroscopyAndTrustRegistryTest --tests org.sensorhub.impl.utils.rad.output.OccupancyOutputConcurrencyTest || exit /b 1
 
-call gradlew.bat --no-parallel :sensorhub-driver-aspect:test --tests com.botts.impl.sensor.aspect.MessageHandlerJournalTest :sensorhub-driver-ffmpeg:test --tests org.sensorhub.impl.sensor.ffmpeg.controls.FileControlPublicationTest --tests org.sensorhub.impl.sensor.ffmpeg.MediaMtxSidecarManagerTest --tests org.sensorhub.impl.sensor.ffmpeg.FFMPEGSensorReconnectTest --tests org.sensorhub.impl.sensor.ffmpeg.controls.hls.HlsStreamHandlerTest --tests org.sensorhub.impl.sensor.ffmpeg.outputs.FileOutputTimestampNormalizerTest --tests org.sensorhub.mpegts.MpegTsProcessorTranscodeTimingTest :sensorhub-driver-rapiscan:test --tests com.botts.impl.sensor.rapiscan.MessageHandlerJournalTest :sensorhub-driver-rs350:test --tests com.botts.impl.sensor.rs350.MessageHandlerJournalTest || exit /b 1
+call gradlew.bat --no-parallel :sensorhub-driver-aspect:test --tests com.botts.impl.sensor.aspect.MessageHandlerJournalTest :sensorhub-driver-ffmpeg:test --tests org.sensorhub.impl.sensor.ffmpeg.controls.FileControlPublicationTest --tests org.sensorhub.impl.sensor.ffmpeg.controls.HLSControlHandlerRegistryTest --tests org.sensorhub.impl.sensor.ffmpeg.MediaMtxSidecarManagerTest --tests org.sensorhub.impl.sensor.ffmpeg.FFMPEGSensorReconnectTest --tests org.sensorhub.impl.sensor.ffmpeg.controls.hls.HlsStreamHandlerTest --tests org.sensorhub.impl.sensor.ffmpeg.outputs.FileOutputHlsOptionsTest --tests org.sensorhub.impl.sensor.ffmpeg.outputs.FileOutputTimestampNormalizerTest --tests org.sensorhub.mpegts.MpegTsProcessorTranscodeTimingTest :sensorhub-driver-rapiscan:test --tests com.botts.impl.sensor.rapiscan.MessageHandlerJournalTest :sensorhub-driver-rs350:test --tests com.botts.impl.sensor.rs350.MessageHandlerJournalTest || exit /b 1
 
 call gradlew.bat build -x test -x osgi || exit /b 1
 

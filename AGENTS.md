@@ -9,10 +9,13 @@ Workspace skills for AI agents are also checked into [`.agents/skills/`](.agents
 - [`.agents/skills/oscar-v312-feature-blueprints/SKILL.md`](.agents/skills/oscar-v312-feature-blueprints/SKILL.md) — File-by-file implementation blueprints for `v3.12.0` (`MobileDetectorSystem` and Opt-In Custom Widget Dashboards).
 
 Companion developer playbooks in `docs/`:
+- [`docs/MAINTAINER_HANDOVER.md`](docs/MAINTAINER_HANDOVER.md) — Day-1 lead maintainer runbook: 9-repo governance & `@ORNL/oscar-maintainers` `CODEOWNERS` transition, release cutting & Ed25519 2-release bridge key rotation, rebuilding the 50-lane staging runner & 10-year torture fixture, vendoring `ORNL/osh-js`, and annual LTS maintenance calendar.
+- [`docs/STORAGE_INTERNALS.md`](docs/STORAGE_INTERNALS.md) — 15-minute code map of `ArchiveCatalog`, `OscarTieredObsStore`, `ParquetArchiveReader`, and `JsonCqlEvaluator` (end-to-end Mermaid call flow, method index, lock/concurrency/sparse-telemetry invariants, and exact integration test commands).
 - [`docs/CUSTOM_WIDGET_DASHBOARDS_GUIDE.md`](docs/CUSTOM_WIDGET_DASHBOARDS_GUIDE.md) — Full 17-widget operator catalog plus the 10-step developer & AI-agent checklist for authoring, validating, localizing, and testing new custom dashboard widgets.
 - [`docs/PREDICTIVE_SUBSYSTEM_HEALTH_SPEC.md`](docs/PREDICTIVE_SUBSYSTEM_HEALTH_SPEC.md) & [`SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md`](https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/SUBSYSTEM_HEALTH_DEVELOPER_GUIDE.md) (`ORNL/osh-oakridge-modules`) — Cross-repo specification, Layer 1 `SubsystemAssessmentRule` & Layer 2 `EquipmentDiagnosticAdvisor` SPIs, driver telemetry contracts, bounded newest-first backfill worker, and read-only host-health contract.
 - [`docs/REGRESSION_AND_RELEASE_CERTIFICATION.md`](docs/REGRESSION_AND_RELEASE_CERTIFICATION.md) — Local & manual `workflow_dispatch` 50-lane staging certification runbook (Section 5) and the multi-repo checklist for adding new datastreams or Java `*Config` fields safely (Section 6).
 - [`docs/RADIATION_DETECTOR_DRIVER_GUIDE.md`](docs/RADIATION_DETECTOR_DRIVER_GUIDE.md) — End-to-end guide for adding new radiation portal or mobile detector drivers.
+- [`docs/ADDING_A_LANGUAGE.md`](docs/ADDING_A_LANGUAGE.md) — 1-page mechanical partner guide for adding new LTR or RTL languages via `registry.json`, `npm run locale:add`, 6 lazy per-locale JSON packs, Java `ConfigMessages`/`README_<lang>.md`, Academy Proxy, NMT DTCs, and 40 WebVTT caption tracks.
 
 ---
 
@@ -24,7 +27,7 @@ Companion developer playbooks in `docs/`:
 | --- | --- | --- | --- | --- |
 | [`ORNL/oscar`](https://github.com/ORNL/oscar) | `.` (root) | `main` | Gradle composite build, Docker/Compose, setup/upgrade/backup scripts, release bundles, docs, roadmap | [`AGENTS.md`](AGENTS.md) |
 | [`ORNL/osh-core`](https://github.com/ORNL/osh-core) | `include/osh-core` | `OSCAR` | OpenSensorHub core runtime, Jetty HTTP server, ConSys API, `FederatedObsStore`, module registry | Inherited from root `AGENTS.md` |
-| [`ORNL/osh-addons`](https://github.com/ORNL/osh-addons) | `include/osh-addons` | `OSCAR` | `OscarTieredObsStore` (`PARQUET_PRIMARY`), PostGIS hot store, DuckDB Parquet federation, FFmpeg/HLS | Inherited from root `AGENTS.md` |
+| [`ORNL/osh-addons`](https://github.com/ORNL/osh-addons) | `include/osh-addons` | `OSCAR` | `OscarTieredObsStore` (`PARQUET_PRIMARY`), PostGIS hot store, DuckDB Parquet federation, FFmpeg/HLS | [`include/osh-addons/AGENTS.md`](https://github.com/ORNL/osh-addons/blob/OSCAR/AGENTS.md) |
 | [`ORNL/osh-oakridge-modules`](https://github.com/ORNL/osh-oakridge-modules) | `include/osh-oakridge-modules` | `main` | `LaneSystem`, Rapiscan/Aspect/RS-350/D5 drivers, EML, OCR, Cargo UFF, BasicSession auth, Vaadin Admin | [`include/osh-oakridge-modules/AGENTS.md`](https://github.com/ORNL/osh-oakridge-modules/blob/main/AGENTS.md) |
 | [`ORNL/oscar-viewer`](https://github.com/ORNL/oscar-viewer) | `web/oscar-viewer` | `main` | Next.js / React / TypeScript operator console (`/` Dashboard, `/event-log`, `/lane-view`, `/map`, `/health`, `/report-view`, `/servers`, `/users`) | [`web/oscar-viewer/AGENTS.md`](https://github.com/ORNL/oscar-viewer/blob/main/AGENTS.md) |
 | [`ORNL/osh-js`](https://github.com/ORNL/osh-js) | *(npm dependency in `web/oscar-viewer`)* | `add-consys` | Connected Systems REST / MQTT / WebSocket client SDK | — |
@@ -44,6 +47,10 @@ Companion developer playbooks in `docs/`:
   - [Milestone `#3` — Incorporated in `v3.12.0`: Opt-In Custom Widget Dashboards (`/dashboards`)](https://github.com/ORNL/oscar/milestone/3) ([`#81`](https://github.com/ORNL/oscar/issues/81))
   - [Milestone `#4` — Incorporated in `v3.12.0`: Field Cutover & Operational Polish](https://github.com/ORNL/oscar/milestone/4) ([`#74`](https://github.com/ORNL/oscar/issues/74), [`#75`](https://github.com/ORNL/oscar/issues/75), [`#77`](https://github.com/ORNL/oscar/issues/77))
   - [Milestone `#5` — Incorporated in `v3.12.0`: Multi-Year Cold Parquet CQL Count & Query Scale](https://github.com/ORNL/oscar/milestone/5) ([`#84`](https://github.com/ORNL/oscar/issues/84), [`ORNL/osh-addons#21`](https://github.com/ORNL/osh-addons/issues/21), [`ORNL/osh-oakridge-modules#63`](https://github.com/ORNL/osh-oakridge-modules/issues/63))
+  - [Milestone `#11` — Incorporated in `v4.1.0`: Predictive Subsystem Health & 4-Tab `/health`](https://github.com/ORNL/oscar/milestone/11) ([`#146`](https://github.com/ORNL/oscar/issues/146))
+  - [Milestone `#12` — Incorporated in `v4.2.0`: Operational Analytics, Operator Oversight, Post-Repair Verification, Fleet Benchmarking & Zero-SSH Admin GUI](https://github.com/ORNL/oscar/milestone/12) ([`#159`](https://github.com/ORNL/oscar/issues/159)–[`#162`](https://github.com/ORNL/oscar/issues/162), [`#177`](https://github.com/ORNL/oscar/issues/177), [`#178`](https://github.com/ORNL/oscar/issues/178))
+  - [Milestone `#13` — Incorporated in `v4.3.0`: Multi-Tenant OSCAR Academy, Shared `:8444` Presence, Pagination-Scope & Accessible Overflow Tabs](https://github.com/ORNL/oscar/milestone/13) ([`#187`](https://github.com/ORNL/oscar/issues/187), [`#197`](https://github.com/ORNL/oscar/pull/197))
+  - [Milestone `#14` — Planned (`v4.3.1`): Long-Term Institutional Maintainability, Mechanical CI Guards, Safe Decomposition & Pluggable i18n/RTL](https://github.com/ORNL/oscar/milestone/14) ([`#191`](https://github.com/ORNL/oscar/issues/191)–[`#196`](https://github.com/ORNL/oscar/issues/196), [`#198`](https://github.com/ORNL/oscar/issues/198), [`#209`](https://github.com/ORNL/oscar/issues/209))
 - **GitHub Projects v2 Kanban Sync Tool:** [`tools/sync-project-board.mjs`](tools/sync-project-board.mjs) (`node tools/sync-project-board.mjs`)
 
 ### 2.2 Branch-Maintainer (`Write`) Workflow & Admin-Gated Releases
@@ -59,7 +66,7 @@ Companion developer playbooks in `docs/`:
 
 ## 3. Non-Negotiable 50-Lane Scale & Safety Invariants
 
-OSCAR is certified for **continuous 24/7 multi-year operation at 50-lane scale** (`50` RPMs + `50–100` RTSP cameras + continuous EML/OCR/UFF activity). Every change **must** uphold all 8 invariants below:
+OSCAR is certified for **continuous 24/7 multi-year operation at 50-lane scale** (`50` RPMs + `50–100` RTSP cameras + continuous EML/OCR/UFF activity). Every change **must** uphold all 11 invariants below:
 
 1. **Constant Hot PostgreSQL Footprint (Exclusive `PARQUET_PRIMARY`), 25 Persisted Outputs + Live-Only `dailyFile`, Zero-Spill Split-at-Export & Zero Growing SQL Indexes:**
    - `PARQUET_PRIMARY` is the **sole supported storage mode** (`StorageMode.HOT_RETENTION` is `@Deprecated` and fails closed at startup; `:8444` `oscar-sandbox` runs `PARQUET_PRIMARY` with `enabled: false`). All **25** persisted operational, mobile, and evidentiary datastreams (`gammaCounts`, `gammaThreshold`, `neutronCounts`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `emlContextual`, `emlScanContextual`, `emlAnalysis`, `connectionStatus`, `occupancyStatus`, `tamper`, `occupancy`, `adjudication`, `report`, `siteStatistics`, `nationalSummary`, `vehicleOcr`, `location`, `alarm`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport`) batch directly (`~1.49 ms` / 64-row direct child insert, `prepareThreshold=3`, `55 s` range-update throttle) into 30-minute PostgreSQL stage partitions (`osg_*`) that retire after single-connection `verifyHotColdParity()` parity (`ONLY oscar.obs` stays permanently near-empty at `~52` static singleton rows). Meanwhile, `"dailyFile"` is configured in `archive.liveOnlyOutputNames: ["dailyFile"]`: `OscarTieredObsStore.add()` short-circuits in `O(1)` (`0` PG/WAL/Parquet rows, `~35%` lower 50-lane telemetry volume) while ConSys MQTT streams live frames and `DailyFileJournalService` `/buckets/dailyfiles/dailyfile-slice` serves both today's unsealed live journal (`~11 ms`) and historical published CSVs.
@@ -89,20 +96,34 @@ OSCAR is certified for **continuous 24/7 multi-year operation at 50-lane scale**
    - Preserve all 8 canonical Viewer routes (`/`, `/map`, `/event-log`, `/lane-view`, `/report-view`, `/health`, `/servers`, `/users`), `scopedHref` `?view=<scope>` propagation, and `data-testid` attributes verified by `ORNL/oscar-regression` and `ORNL/oscar-video-guides`. New workspaces (such as `v3.12.0` `/dashboards`) must be **opt-in and additive**.
 6. **Safety-Critical Global `AlarmAudio` Singleton:**
    - `AlarmAudio` must remain mounted once inside `web/oscar-viewer/src/app/Providers.tsx` so audible Gamma and Neutron radiation alarms sound on every route without duplicate per-widget audio instances.
-7. **4-Locale Parity (`en`, `es`, `fr`, `el`) & Release Metadata Lockstep:**
-   - Maintain 4-locale parity across Viewer catalogs (`npm run validate:locales`), SensorHub Admin `ConfigMessages*.properties` and `README{,_es,_fr,_el}.md` (`:sensorhub-webui-oscar:test`), and release metadata (`node tools/validate-release-metadata.js`).
+7. **Pluggable Locale Parity (`en`, `es`, `fr`, `el` full + `zh`, `hi`, `ar`, `bn`, `pt`, `ru`, `ur` UI packs) & Release Metadata Lockstep:**
+   - Maintain 100% locale parity across all registered locales in `web/oscar-viewer/src/locales/registry.json` (`npm run validate:locales`), all 20 built-in Predictive Maintenance rule titles/descriptions/parameters/units (`node tools/validate-architecture-invariants.js`), SensorHub Admin `ConfigMessages*.properties` and `README*.md` (`:sensorhub-webui-oscar:test`), 11-language `oscar-academy-proxy` LTR/RTL pages (`./tools/test-academy.sh`), 11-language NMT DTC catalog (`tools/nmt-handoff-sdk/schemas/dtc-catalog-i18n.v1.json`), and release metadata (`node tools/validate-release-metadata.js`). See [`docs/ADDING_A_LANGUAGE.md`](docs/ADDING_A_LANGUAGE.md).
 8. **Strict Repository Sanitization:**
-   - Never commit private RFC1918 lab IP addresses, internal `.local` / lab hostnames, credentials, `.DS_Store`, or non-redistributable vendor/EML binaries (`tools/validate-packaged-release.js`).
+   - Never commit private RFC1918 lab IP addresses, private tailnet hostnames, internal `.local` / lab hostnames, credentials, `.DS_Store`, or non-redistributable vendor/EML binaries (`tools/validate-packaged-release.js`).
+9. **Zero-`docker.sock` Host-Agent & Multi-Tenant Academy Isolation (`v4.2.0` / `v4.3.0`):**
+   - Never mount `/var/run/docker.sock` into `oscar`, `oscar-gateway`, `oscar-postgis`, `oscar-sandbox`, or `oscar-academy-proxy`. All host orchestration (System Update, UPS shutdown, Host Health, Host Admin GUI, and Multi-Tenant Academy session provisioning) must cross a strictly allowlisted host-daemon or control-file boundary.
+   - `oscar-academy-agent.py` must keep `ADMIN_VERBS` (`drain`, `resume`, `pool-status`) restricted to `root` / daemon UID via Linux `SO_PEERCRED` (`oscar-academy-proxy` runs as unprivileged `65532` and may call only session lifecycle verbs), keep `request_queue_size >= 256` with per-user serialized locks and async teardown flush grace, isolate each trainee onto a dedicated per-user bridge network + ephemeral tmpfs + `PARQUET_PRIMARY` (`enabled: false`), and verify every change with `./tools/test-academy.sh`.
+10. **Viewer Pagination-Scope, Aggregate-Truth & Overflow Navigation Invariants (`v4.3.0`):**
+    - Never compute multi-page selection totals, bulk-action confirmation counts (such as `selectedNeutronCount` under `Select all filtered alarms`), unread badges, or filtered summary chips from only the currently rendered page (`activePageSourceRows` / Page 0 slice). Always query the exact server-wide filtered set via O(1) ConSys `/observations/count` or enumerate the exact active filter + UpSet mask set, and never enable client-side sorting/filtering on a server-paginated grid (`sortingMode="server"`).
+    - Never introduce hidden-scrollbar horizontal tab strips (`overflow-x: auto; scrollbar-width: none`); route all multi-tab navigation bars through the shared accessible `<OverflowTabs>` component (`web/oscar-viewer/src/app/_components/common/OverflowTabs.tsx`).
+    - Keep Viewer UI refactoring incremental and characterization-tested: extract self-contained hooks and per-domain panel components without altering ConSys query bounds, pagination invariants, or `data-testid` regression selectors.
+11. **Instant GOP-Seeded Live HLS Startup & Zero-Transcode Dual-Stream ABR (`v4.3.3+`, [`docs/LIVE_VIDEO.md`](docs/LIVE_VIDEO.md)):**
+    - Never introduce a server-side `HTTP 404` holdback on `master.m3u8` waiting for an optional low-bitrate substream, never raise Viewer `liveSyncDurationCount` above `1`, and always keep `testBandwidth: false` in `HLSVideoComponent.tsx` so `hls.js` honors `computeInitialAbrBandwidthEstimate()` (`sessionStorage` -> `navigator.connection` -> `8 Mbps` fallback) and opens the already-hot GOP-seeded `live.m3u8` immediately on fast LAN/Wi-Fi/5G links without spinning up cold on-demand substreams.
+    - Keep substreams strictly on-demand (`0` idle sockets when unwatched) and packet-copy only (`-c:v copy`, never server-side FFmpeg software transcoding), with `HlsStreamHandler` bounding slow-GOP `GET low.m3u8` readiness waits to `6.5 s` (aborting immediately on failure). Keep `bluenviron/mediamtx` pinned at `1.12.2` until physically re-certified against Reolink RTSP TCP interleaving.
 
 ---
 
 ## 4. Quick Local Verification Commands
 
 ```bash
-# 1. Validate release & localized operator manual metadata
+# 1. Validate release metadata, localized operator manuals & architectural invariants
 node tools/validate-release-metadata.js
+node tools/validate-architecture-invariants.js
 
-# 2. Run self-contained Java module & security unit tests
+# 2. Run Multi-Tenant Academy proxy + host-agent unit & SO_PEERCRED tests
+./tools/test-academy.sh
+
+# 3. Run self-contained Java module & security unit tests
 ./gradlew --no-parallel \
   :sensorhub-service-oscar:test \
   :sensorhub-webui-oscar:test \
@@ -116,6 +137,6 @@ node tools/validate-release-metadata.js
   :sensorhub-driver-kromek-d5:test \
   :sensorhub-driver-rapiscan:test
 
-# 3. Validate OSCAR Viewer locales, TypeScript, production bundle, and Cypress component suite
+# 4. Validate OSCAR Viewer locales, TypeScript, production bundle, and Cypress component suite
 (cd web/oscar-viewer && npm run validate:locales && npm run lint && npm run build && npm run test:component)
 ```
