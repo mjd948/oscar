@@ -46,6 +46,38 @@ oscar_version() {
     printf '%s' "$v"
 }
 
+sync_academy_env_version() {
+    local academy_dir=$1 target_ver=$2
+    local cfg_file="$academy_dir/academy.env"
+    [[ -f $cfg_file && ! -L $cfg_file ]] || return 0
+    local current_ver
+    current_ver=$(env_value OSCAR_VERSION '' "$cfg_file")
+    if [[ $current_ver == "$target_ver" ]]; then
+        return 0
+    fi
+    python3 - "$cfg_file" "$target_ver" <<'PY' | academy_safe_helper write-stdin "$academy_dir" academy.env 0750 0600
+import sys
+
+cfg_path, target_ver = sys.argv[1], sys.argv[2]
+with open(cfg_path, "r", encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+
+replaced = False
+out = []
+for line in lines:
+    if line.startswith("OSCAR_VERSION="):
+        out.append(f"OSCAR_VERSION={target_ver}")
+        replaced = True
+    else:
+        out.append(line)
+if not replaced:
+    out.insert(0, f"OSCAR_VERSION={target_ver}")
+sys.stdout.write("\n".join(out) + "\n")
+PY
+    printf 'Updated OSCAR Academy trainee image tag in %s: %s -> %s\n' \
+        "$cfg_file" "${current_ver:-unset}" "$target_ver"
+}
+
 resolve_academy_dir() {
     if [[ -n ${OSCAR_ACADEMY_DIR:-} ]]; then
         printf '%s' "$OSCAR_ACADEMY_DIR"
@@ -85,6 +117,27 @@ valid_user_hash() {
 valid_header_name() {
     local value=$1
     [[ $value =~ ^[A-Za-z0-9-]+$ ]]
+}
+
+resolve_valid_org_sop_file() {
+    local candidate=${1:-}
+    [[ -n $candidate ]] || return 1
+    [[ -f "$script_dir/oscar-academy-agent.py" && ! -L "$script_dir/oscar-academy-agent.py" ]] || return 1
+    python3 - "$script_dir/oscar-academy-agent.py" "$candidate" <<'PY'
+import importlib.util, sys
+
+agent_path, candidate = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("oscar_academy_agent_check", agent_path)
+if spec is None or spec.loader is None:
+    raise SystemExit(1)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["oscar_academy_agent_check"] = mod
+spec.loader.exec_module(mod)
+resolved = mod.resolve_org_sop_mount(candidate, log_warnings=False)
+if not resolved:
+    raise SystemExit(1)
+print(resolved)
+PY
 }
 
 json_escape() {
@@ -449,7 +502,7 @@ stage_proxy_runtime_secrets() {
 do_init() {
     local mode="standalone" port="8445" bind_host="" max_sessions="4" idle_ttl="30" max_ttl="240"
     local trainee_role="admin" initial_track="operator" hostname_val="" tls_cert_src="" tls_key_src=""
-    local access_code_src="" hub_secret_src="" skip_build=false enable_tls=""
+    local access_code_src="" hub_secret_src="" org_sop_src="" org_sop_file="" skip_build=false enable_tls=""
     local proxy_secret_hdr="X-Oscar-Academy-Secret" proxy_user_hdr="X-Forwarded-User"
     local proxy_uid_hdr="" proxy_groups_hdr="X-Forwarded-Groups"
     local per_session_ram="2048" reserve_ram="3072"
@@ -471,6 +524,7 @@ do_init() {
             --tls-key) tls_key_src=${2:?Missing value for --tls-key}; shift 2 ;;
             --access-code-file) access_code_src=${2:?Missing value for --access-code-file}; shift 2 ;;
             --hub-secret-file|--proxy-secret-file) hub_secret_src=${2:?Missing value for --hub-secret-file}; shift 2 ;;
+            --org-sop-file) org_sop_src=${2:?Missing value for --org-sop-file}; shift 2 ;;
             --proxy-secret-header) proxy_secret_hdr=${2:?Missing value for --proxy-secret-header}; shift 2 ;;
             --proxy-user-header) proxy_user_hdr=${2:?Missing value for --proxy-user-header}; shift 2 ;;
             --proxy-uid-header) proxy_uid_hdr=${2:?Missing value for --proxy-uid-header}; shift 2 ;;
@@ -510,6 +564,12 @@ do_init() {
         [[ -n $tls_cert_src && -n $tls_key_src ]] || fail "Provide both --tls-cert and --tls-key together."
         [[ -f $tls_cert_src && ! -L $tls_cert_src && -s $tls_cert_src ]] || fail "--tls-cert must be a non-empty regular file."
         [[ -f $tls_key_src && ! -L $tls_key_src && -s $tls_key_src ]] || fail "--tls-key must be a non-empty regular file."
+    fi
+    if [[ -n $org_sop_src ]]; then
+        [[ -f $org_sop_src && ! -L $org_sop_src && -s $org_sop_src ]] || \
+            fail "--org-sop-file must be a non-empty regular .json file (symlinks are not allowed)."
+        org_sop_file=$(resolve_valid_org_sop_file "$org_sop_src") || \
+            fail "--org-sop-file must be a valid UTF-8 JSON object (.json, <= 256 KiB)."
     fi
 
     if [[ -z $bind_host ]]; then
@@ -625,6 +685,10 @@ ACADEMY_PROXY_UID_HEADER=$proxy_uid_hdr
 ACADEMY_PROXY_GROUPS_HEADER=$proxy_groups_hdr
 ACADEMY_AGENT_SOCKET=$runtime_dir/control/agent.sock
 ACADEMY_RUNTIME_DIR=$runtime_dir
+# Optional host path to an Organization SOP & Training Flow JSON pack (<= 256 KiB,
+# readable by container UID 10001 e.g. chmod 0644). Mounted read-only into every
+# trainee container at /var/lib/oscar/extensions/sop/organization-sop.json.
+ACADEMY_ORG_SOP_FILE=$org_sop_file
 EOF
 
     if ! $skip_build && command -v docker >/dev/null 2>&1; then
@@ -635,6 +699,9 @@ EOF
     printf '  Config:         %s/academy.env\n' "$academy_dir"
     printf '  Listen:         %s:%s (TLS=%s)\n' "$bind_host" "$port" "$enable_tls"
     printf '  Session Cap:    %s concurrent trainee sandboxes (idle %sm, max %sm)\n' "$max_sessions" "$idle_ttl" "$max_ttl"
+    if [[ -n $org_sop_file ]]; then
+        printf '  Org SOP Pack:   configured (mounted :ro -> /var/lib/oscar/extensions/sop/organization-sop.json)\n'
+    fi
     if [[ -n $generated_code ]]; then
         printf '  Class Code:     %s (saved in %s/secrets/access-code.txt)\n' "$generated_code" "$academy_dir"
     fi
@@ -646,12 +713,15 @@ EOF
 
 do_install_agent() {
     require_root
-    local academy_dir cfg_file unit_path
+    local academy_dir cfg_file unit_path ver
     academy_dir=$(resolve_academy_dir)
     cfg_file="$academy_dir/academy.env"
     [[ -f $cfg_file && ! -L $cfg_file ]] || fail "Run 'sudo bash oscar.sh academy init' before install-agent."
     [[ -f "$script_dir/oscar-academy-agent.py" && ! -L "$script_dir/oscar-academy-agent.py" ]] || \
         fail "Missing oscar-academy-agent.py in $script_dir"
+
+    ver=$(oscar_version)
+    sync_academy_env_version "$academy_dir" "$ver"
 
     academy_safe_helper ensure-dir "$systemd_dir" 0755 -1
     unit_path="$systemd_dir/oscar-academy-agent.service"
@@ -713,6 +783,7 @@ do_start() {
     [[ -f $cfg_file && ! -L $cfg_file ]] || fail "Run 'sudo bash oscar.sh academy init' before start."
 
     ver=$(oscar_version)
+    sync_academy_env_version "$academy_dir" "$ver"
     docker image inspect "oscar:${ver}" >/dev/null 2>&1 || \
         fail "Docker image oscar:${ver} is not loaded yet. Run 'sudo bash oscar.sh init' or load offline images first."
     docker image inspect "oscar-postgis:${ver}" >/dev/null 2>&1 || \
@@ -782,13 +853,16 @@ do_status() {
     [[ ${1:-} == "--json" ]] && json_mode=true
     local academy_dir cfg_file tunnel_file initialized=false agent_active=false proxy_running=false tunnel_running=false
     local mode="" port=8445 bind_host="" max_sessions=4 idle_ttl=30 max_ttl=240 active_sessions=0
+    local trainee_ver="" release_ver
     local mem_mib arc_mib eff_mib
 
     academy_dir=$(resolve_academy_dir)
     cfg_file="$academy_dir/academy.env"
     tunnel_file="$academy_dir/tunnel.env"
+    release_ver=$(oscar_version)
     if [[ -f $cfg_file && ! -L $cfg_file ]]; then
         initialized=true
+        trainee_ver=$(env_value OSCAR_VERSION '' "$cfg_file")
         mode=$(env_value ACADEMY_AUTH_MODE 'standalone' "$cfg_file")
         port=$(env_value ACADEMY_PORT '8445' "$cfg_file")
         bind_host=$(env_value ACADEMY_BIND_HOST '0.0.0.0' "$cfg_file")
@@ -803,19 +877,31 @@ do_status() {
     arc_mib=$(zfs_arc_reclaimable_mib)
     eff_mib=$((mem_mib + arc_mib))
 
-    local draining=false drain_reason=""
+    local draining=false drain_reason="" org_sop_configured=false org_sop_env=""
+    if [[ $initialized == true ]]; then
+        org_sop_env=$(env_value ACADEMY_ORG_SOP_FILE '' "$cfg_file")
+    fi
     if [[ -f "$runtime_dir/sessions.json" && ! -L "$runtime_dir/sessions.json" ]]; then
         active_sessions=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(int(d.get("activeSessions", 0)))' "$runtime_dir/sessions.json" 2>/dev/null || echo 0)
         draining=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("draining") else "false")' "$runtime_dir/sessions.json" 2>/dev/null || echo false)
         drain_reason=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(str(d.get("drainReason", "")))' "$runtime_dir/sessions.json" 2>/dev/null || true)
+        if [[ $agent_active == true ]]; then
+            org_sop_configured=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("orgSopConfigured") else "false")' "$runtime_dir/sessions.json" 2>/dev/null || echo false)
+        fi
+    fi
+    if [[ $agent_active != true && -n $org_sop_env ]]; then
+        if resolve_valid_org_sop_file "$org_sop_env" >/dev/null 2>&1; then
+            org_sop_configured=true
+        fi
     fi
 
     if $json_mode; then
-        printf '{"initialized":%s,"agentActive":%s,"proxyRunning":%s,"tunnelRunning":%s,"authMode":"%s","bindHost":"%s","port":%s,"activeSessions":%s,"maxSessions":%s,"idleTtlMinutes":%s,"maxTtlMinutes":%s,"draining":%s,"drainReason":"%s","effectiveAvailableRamMib":%s,"memAvailableMib":%s,"zfsArcReclaimableMib":%s}\n' \
+        printf '{"initialized":%s,"agentActive":%s,"proxyRunning":%s,"tunnelRunning":%s,"authMode":"%s","bindHost":"%s","port":%s,"traineeVersion":"%s","releaseVersion":"%s","activeSessions":%s,"maxSessions":%s,"idleTtlMinutes":%s,"maxTtlMinutes":%s,"draining":%s,"drainReason":"%s","orgSopConfigured":%s,"effectiveAvailableRamMib":%s,"memAvailableMib":%s,"zfsArcReclaimableMib":%s}\n' \
             "$initialized" "$agent_active" "$proxy_running" "$tunnel_running" \
             "$(json_escape "$mode")" "$(json_escape "$bind_host")" "$port" \
+            "$(json_escape "$trainee_ver")" "$(json_escape "$release_ver")" \
             "$active_sessions" "$max_sessions" "$idle_ttl" "$max_ttl" \
-            "$draining" "$(json_escape "$drain_reason")" \
+            "$draining" "$(json_escape "$drain_reason")" "$org_sop_configured" \
             "$eff_mib" "$mem_mib" "$arc_mib"
         return 0
     fi
@@ -824,9 +910,17 @@ do_status() {
     printf '  Initialized:     %s\n' "$initialized"
     printf '  Auth Mode:       %s\n' "${mode:-not configured}"
     printf '  Listen:          %s:%s\n' "${bind_host:-n/a}" "$port"
+    if [[ $initialized == true ]]; then
+        local ver_note=""
+        if [[ -n $trainee_ver && $trainee_ver != "$release_ver" ]]; then
+            ver_note=" (differs from release ${release_ver} — run 'academy install-agent && academy start')"
+        fi
+        printf '  Trainee Image:   oscar:%s%s\n' "${trainee_ver:-unknown}" "$ver_note"
+    fi
     printf '  Host Agent:      %s\n' "$([[ $agent_active == true ]] && echo RUNNING || echo STOPPED)"
     printf '  Edge Proxy:      %s\n' "$([[ $proxy_running == true ]] && echo RUNNING || echo STOPPED)"
     printf '  Hub Tunnel:      %s\n' "$([[ $tunnel_running == true ]] && echo RUNNING || echo STOPPED)"
+    printf '  Org SOP Pack:    %s\n' "$([[ $org_sop_configured == true ]] && echo "CONFIGURED (read-only mount)" || echo "default (shipped baseline)")"
     printf '  Maintenance:     %s%s\n' "$([[ $draining == true ]] && echo DRAINING || echo OPEN)" "$([[ -n $drain_reason ]] && printf ' (%s)' "$drain_reason" || true)"
     printf '  Active Sessions: %s / %s (idle TTL %sm, max TTL %sm)\n' "$active_sessions" "$max_sessions" "$idle_ttl" "$max_ttl"
     printf '  Host RAM:        %s MiB effective (%s MiB MemAvailable + %s MiB reclaimable OpenZFS ARC)\n' "$eff_mib" "$mem_mib" "$arc_mib"
@@ -1089,7 +1183,8 @@ OSCAR Academy — Multi-Tenant Remote Onboarding Sandbox Administration
       [--bind-host 0.0.0.0|127.0.0.1] [--max-sessions 4]
       [--idle-ttl-minutes 30] [--max-ttl-minutes 240]
       [--trainee-role admin|operator|viewer] [--initial-track operator|supervisor|administrator]
-      [--tls-cert FILE --tls-key FILE] [--access-code-file FILE] [--hub-secret-file FILE]
+      [--org-sop-file FILE] [--tls-cert FILE --tls-key FILE]
+      [--access-code-file FILE] [--hub-secret-file FILE]
   sudo ./oscar.sh academy install-agent | uninstall-agent
   sudo ./oscar.sh academy start [--allow-low-memory] [--skip-build]
   sudo ./oscar.sh academy stop

@@ -433,8 +433,10 @@ for must in (
     "-XX:+UseCompactObjectHeaders",
 ):
     assert must in osc_cmd, f"OSCAR trainee container missing {must}: {osc_cmd}"
-for forbidden in ("docker.sock", "oscar_oscar_state", "oscar_postgres_data", "OSCAR_ARCHIVE_DIR"):
+for forbidden in ("docker.sock", "oscar_oscar_state", "oscar_postgres_data", "OSCAR_ARCHIVE_DIR", "organization-sop.json", "/var/lib/oscar/extensions/sop"):
     assert forbidden not in osc_cmd, f"OSCAR trainee container contains forbidden mount/token {forbidden}: {osc_cmd}"
+assert st.get("orgSopConfigured") is False, f"Expected orgSopConfigured=False by default, got {st}"
+assert json.loads(snap_text).get("orgSopConfigured") is False, "Expected sessions.json orgSopConfigured=False by default"
 
 assert any(c == "network connect oscar_academy_s_aaaa11112222 oscar-academy-proxy" for c in cmds), \
     "Proxy container was not connected to trainee session network"
@@ -557,6 +559,13 @@ PY
 pass "oscar-academy-agent.py 5-verb validation, ZFS-ARC RAM preflight, isolation, cap, reset/stop & idle/max TTL reapers verified"
 
 # ------------------------------------------------------------------------------
+# 3b. ACADEMY_ORG_SOP_FILE Validation & Read-Only Trainee Mount Python Unittests
+# ------------------------------------------------------------------------------
+echo "--- [3b] ACADEMY_ORG_SOP_FILE validation & read-only trainee mount tests ---"
+python3 "$repo_root/tools/test-academy-org-sop.py" >/dev/null
+pass "ACADEMY_ORG_SOP_FILE validation, :ro container mount (/var/lib/oscar/extensions/sop/organization-sop.json), and fail-safe rejection verified"
+
+# ------------------------------------------------------------------------------
 # 4. oscar-academy.sh CLI Commands & Symlink Hardening Tests
 # ------------------------------------------------------------------------------
 echo "--- [4] oscar-academy.sh CLI init, status, sessions, kick, tunnel & symlink safety ---"
@@ -587,8 +596,9 @@ run_academy_cli init --mode standalone --hostname "$long_fqdn" --port 8446 --max
 [[ -s "$acad_state/tls/server.crt" && -s "$acad_state/tls/server.key" ]] || fail "standalone init did not generate dedicated TLS cert/key"
 openssl x509 -in "$acad_state/tls/server.crt" -noout -ext subjectAltName | grep -Fq "DNS:${long_fqdn}" || fail "Academy TLS cert SAN missing >64-char FQDN"
 grep -Fxq 'ACADEMY_AUTH_MODE=standalone' "$acad_state/academy.env" || fail "academy.env missing standalone mode"
+grep -Fxq 'ACADEMY_ORG_SOP_FILE=' "$acad_state/academy.env" || fail "academy.env must include blank ACADEMY_ORG_SOP_FILE= by default"
 
-# 4b. Symlinked input secrets MUST be rejected fail-closed without touching sentinel
+# 4b. Symlinked input secrets & invalid SOP files MUST be rejected fail-closed without touching sentinel
 ln -s "$sentinel" "$cli_dir/evil-code.txt"
 if run_academy_cli init --mode standalone --access-code-file "$cli_dir/evil-code.txt" --skip-build >/dev/null 2>&1; then
     fail "oscar-academy.sh accepted symlinked --access-code-file"
@@ -596,6 +606,14 @@ fi
 ln -s "$sentinel" "$cli_dir/evil-key.txt"
 if run_academy_cli enable-tunnel --domain hub.example.org --service academy --auth-key-file "$cli_dir/evil-key.txt" --skip-start >/dev/null 2>&1; then
     fail "oscar-academy.sh accepted symlinked --auth-key-file"
+fi
+ln -s "$sentinel" "$cli_dir/evil-sop.json"
+if run_academy_cli init --mode standalone --org-sop-file "$cli_dir/evil-sop.json" --skip-build >/dev/null 2>&1; then
+    fail "oscar-academy.sh accepted symlinked --org-sop-file"
+fi
+printf '{invalid json\n' >"$cli_dir/broken-sop.json"
+if run_academy_cli init --mode standalone --org-sop-file "$cli_dir/broken-sop.json" --skip-build >/dev/null 2>&1; then
+    fail "oscar-academy.sh accepted malformed --org-sop-file"
 fi
 [[ $(cat "$sentinel") == "UNTOUCHED-ACADEMY-SENTINEL" ]] || fail "Symlink refusal modified sentinel!"
 
@@ -605,8 +623,14 @@ run_academy_cli init --mode hub --max-sessions 6 --skip-build >/dev/null
 grep -Fxq 'ACADEMY_BIND_HOST=127.0.0.1' "$acad_state/academy.env" || fail "hub mode must default ACADEMY_BIND_HOST=127.0.0.1"
 [[ -s "$acad_state/secrets/hub-secret.txt" ]] || fail "hub init did not create hub-secret.txt"
 
-# 4d. install-agent & uninstall-agent write clean systemd unit
+# 4d. install-agent syncs stale OSCAR_VERSION in academy.env to release version & writes clean systemd unit
+expected_ver=$(awk -F= '$1 == "OSCAR_VERSION" { print $2 }' "$repo_root/dist/release/.env.example" | tail -n 1 | tr -d '\r')
+sed -i.bak 's/^OSCAR_VERSION=.*/OSCAR_VERSION=4.3.2/' "$acad_state/academy.env" && rm -f "$acad_state/academy.env.bak"
+grep -Fxq 'OSCAR_VERSION=4.3.2' "$acad_state/academy.env" || fail "failed seeding stale OSCAR_VERSION=4.3.2"
 run_academy_cli install-agent >/dev/null
+[[ $(stat -c '%a' "$acad_state/academy.env") == "600" ]] || fail "academy.env must remain mode 600 after version sync"
+grep -Fxq "OSCAR_VERSION=${expected_ver}" "$acad_state/academy.env" || fail "install-agent did not sync stale OSCAR_VERSION to ${expected_ver}"
+grep -Fxq 'ACADEMY_MAX_SESSIONS=6' "$acad_state/academy.env" || fail "install-agent version sync lost operator settings in academy.env"
 [[ -f "$acad_systemd/oscar-academy-agent.service" ]] || fail "install-agent did not write systemd unit"
 grep -Fq 'oscar-academy-agent.py' "$acad_systemd/oscar-academy-agent.service" || fail "systemd unit missing agent script"
 grep -Fxq 'RuntimeDirectoryPreserve=yes' "$acad_systemd/oscar-academy-agent.service" || fail "systemd unit missing RuntimeDirectoryPreserve=yes (#233)"
@@ -615,11 +639,15 @@ run_academy_cli uninstall-agent >/dev/null
 
 # 4e. status --json, sessions --json & kick against live mocked agent
 status_json=$(run_academy_cli status --json)
-python3 - "$status_json" <<'PY'
+python3 - "$status_json" "$expected_ver" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
+expected_ver = sys.argv[2]
 assert d["initialized"] is True and d["authMode"] == "hub" and d["maxSessions"] == 6
+assert d["traineeVersion"] == expected_ver, f"Expected traineeVersion={expected_ver}, got {d}"
+assert d["releaseVersion"] == expected_ver, f"Expected releaseVersion={expected_ver}, got {d}"
 assert d["activeSessions"] == 1
+assert d["orgSopConfigured"] is False, f"Expected orgSopConfigured=False against default agent, got {d}"
 assert d["zfsArcReclaimableMib"] == 5120
 assert d["effectiveAvailableRamMib"] == 7168
 PY
@@ -632,6 +660,40 @@ python3 - "$sessions_after" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["activeSessions"] == 0, f"Expected 0 sessions after kick, got {d}"
+PY
+
+# 4e-sop. init --org-sop-file records canonical path, survives install-agent, and status --json reports orgSopConfigured without leaking host path
+printf '{"schema":"org.oscar.sop-pack","version":1,"organizationName":"Port Alpha","scenarios":[{"id":"gamma-alarm","title":"Gamma","steps":["Check frames."]}]}\n' >"$cli_dir/org-sop.json"
+sop_state="$cli_dir/academy-sop-state"
+sop_runtime="$cli_dir/academy-sop-runtime"
+sop_systemd="$cli_dir/academy-sop-systemd"
+mkdir -p "$sop_runtime" "$sop_systemd"
+OSCAR_ACADEMY_ALLOW_NONROOT=1 \
+OSCAR_ACADEMY_SKIP_SYSTEMD=1 \
+OSCAR_ACADEMY_DIR="$sop_state" \
+OSCAR_ACADEMY_RUNTIME_DIR="$sop_runtime" \
+OSCAR_ACADEMY_SYSTEMD_DIR="$sop_systemd" \
+ACADEMY_MEMINFO_FILE="$meminfo_path" \
+ACADEMY_ZFS_ARCSTATS_FILE="$arcstats_path" \
+    bash "$repo_root/dist/release/oscar.sh" academy init --mode hub --org-sop-file "$cli_dir/org-sop.json" --skip-build >/dev/null
+resolved_sop_path=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$cli_dir/org-sop.json")
+grep -Fxq "ACADEMY_ORG_SOP_FILE=${resolved_sop_path}" "$sop_state/academy.env" || fail "academy.env missing resolved ACADEMY_ORG_SOP_FILE"
+sop_status_json=$(
+    OSCAR_ACADEMY_ALLOW_NONROOT=1 \
+    OSCAR_ACADEMY_SKIP_SYSTEMD=1 \
+    OSCAR_ACADEMY_DIR="$sop_state" \
+    OSCAR_ACADEMY_RUNTIME_DIR="$sop_runtime" \
+    OSCAR_ACADEMY_SYSTEMD_DIR="$sop_systemd" \
+    ACADEMY_MEMINFO_FILE="$meminfo_path" \
+    ACADEMY_ZFS_ARCSTATS_FILE="$arcstats_path" \
+        bash "$repo_root/dist/release/oscar.sh" academy status --json
+)
+python3 - "$sop_status_json" "$resolved_sop_path" <<'PY'
+import json, sys
+raw, sop_path = sys.argv[1], sys.argv[2]
+d = json.loads(raw)
+assert d["orgSopConfigured"] is True, f"Expected orgSopConfigured=True, got {d}"
+assert sop_path not in raw, f"status --json must never leak host SOP filesystem path: {raw}"
 PY
 
 # 4f. enable-tunnel --skip-start & disable-tunnel --purge-state

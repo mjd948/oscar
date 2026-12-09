@@ -2238,6 +2238,7 @@ public static class OscarLongPathTestHelper {
             $script:mockBridgeStatuses = New-Object System.Collections.ArrayList
             $script:mockUpgradeCalls = New-Object System.Collections.ArrayList
             function Assert-Administrator { }
+            function Get-RunningOscarContainerId { return 'mock-oscar-cid' }
             function Invoke-UpdateControlSh {
                 param([string]$ShCmd, [string]$StdinText = '')
                 if ($ShCmd -like '*request.json*') { return $script:mockBridgeRaw }
@@ -2310,6 +2311,170 @@ public static class OscarLongPathTestHelper {
             }
         } finally {
             Remove-Item Env:OSCAR_UPDATE_TEST_MODE -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Verify native PowerShell 5.1 / C# RFC 8032 Ed25519 verifier (OscarEd25519Verifier,
+    # Test-NativeEd25519FileSignature, and Assert-ReleaseSignature) with official RFC 8032
+    # Section 7.1 test vectors, multi-chunk (> 1 MiB) streaming, tamper rejection, strict
+    # S < L non-malleability, canonical point decoding, and multi-key rotation bundles.
+    & {
+        $prevTestMode = $env:OSCAR_UPDATE_TEST_MODE
+        $prevSkipSsl = $env:OSCAR_UPDATE_SKIP_HOST_OPENSSL
+        $prevPubKey = $env:OSCAR_RELEASE_SIGNING_PUBKEY
+        $prevReqSigned = $env:OSCAR_REQUIRE_SIGNED_UPDATES
+        $env:OSCAR_UPDATE_TEST_MODE = '1'
+        $env:OSCAR_UPDATE_SKIP_HOST_OPENSSL = '1'
+        $env:OSCAR_REQUIRE_SIGNED_UPDATES = 'true'
+        try {
+            . $updateScript -Action help
+            function ConvertFrom-TestHex([string]$Hex) {
+                $clean = ($Hex -replace '\s+', '')
+                $bytes = New-Object byte[] ($clean.Length / 2)
+                for ($hi = 0; $hi -lt $bytes.Length; $hi++) {
+                    $bytes[$hi] = [Convert]::ToByte($clean.Substring($hi * 2, 2), 16)
+                }
+                return ,$bytes
+            }
+
+            $edDir = Join-Path $temporaryRoot 'ed25519-rfc8032-suite'
+            $edWork = Join-Path $edDir 'work'
+            New-Item -ItemType Directory -Path $edDir, $edWork -Force | Out-Null
+
+            $pemKey1 = "-----BEGIN PUBLIC KEY-----`nMCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=`n-----END PUBLIC KEY-----`n"
+            $pemKey2 = "-----BEGIN PUBLIC KEY-----`nMCowBQYDK2VwAyEAPUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=`n-----END PUBLIC KEY-----`n"
+            $pemKey3 = "-----BEGIN PUBLIC KEY-----`nMCowBQYDK2VwAyEA/FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU=`n-----END PUBLIC KEY-----`n"
+
+            $sig1 = ConvertFrom-TestHex 'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b'
+            $sig2 = ConvertFrom-TestHex '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00'
+            $sig3 = ConvertFrom-TestHex '6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a'
+            $sigBig = ConvertFrom-TestHex '9261b4d4a131685e6a9f77c843f49d10aa1b0e84a526ca63b1a798ce790a7193be08ede489c8baaa0c92401ce50e23733ea15591d746d53d23003076254d5b04'
+            # Malleable TEST 2 signature with S' = S + L >= L (satisfies group equation without S < L bound)
+            $sig2Malleable = ConvertFrom-TestHex '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69daf52db7415978abc61b2c2eb6aeebfca0387b2eaeb4302aeeb00d291612bb0c10'
+
+            $msg1Path = Join-Path $edDir 'rfc8032-test1.bin'
+            $msg2Path = Join-Path $edDir 'rfc8032-test2.bin'
+            $msg3Path = Join-Path $edDir 'rfc8032-test3.bin'
+            $msgBigPath = Join-Path $edDir 'multi-chunk-1mib.bin'
+
+            [IO.File]::WriteAllBytes($msg1Path, [byte[]]@())
+            [IO.File]::WriteAllBytes($msg2Path, [byte[]]@(0x72))
+            [IO.File]::WriteAllBytes($msg3Path, [byte[]]@(0xAF, 0x82))
+
+            $bigLen = 1048576 + 12345
+            $bigBytes = New-Object byte[] $bigLen
+            $pat = New-Object byte[] 251
+            for ($pi = 0; $pi -lt 251; $pi++) { $pat[$pi] = [byte]$pi }
+            $pos = 0
+            while ($pos -lt $bigLen) {
+                $chunk = [Math]::Min(251, $bigLen - $pos)
+                [Buffer]::BlockCopy($pat, 0, $bigBytes, $pos, $chunk)
+                $pos += $chunk
+            }
+            [IO.File]::WriteAllBytes($msgBigPath, $bigBytes)
+
+            # 1. RFC 8032 Section 7.1 TEST 1, TEST 2, TEST 3 + >1 MiB streaming chunk boundary
+            Assert-True (Test-NativeEd25519FileSignature -FilePath $msg1Path -SignatureBytes $sig1 -PublicKeyPems @($pemKey1)) `
+                'Native Ed25519 verifier failed RFC 8032 TEST 1 (empty message).'
+            Assert-True (Test-NativeEd25519FileSignature -FilePath $msg2Path -SignatureBytes $sig2 -PublicKeyPems @($pemKey2)) `
+                'Native Ed25519 verifier failed RFC 8032 TEST 2 (0x72).'
+            Assert-True (Test-NativeEd25519FileSignature -FilePath $msg3Path -SignatureBytes $sig3 -PublicKeyPems @($pemKey3)) `
+                'Native Ed25519 verifier failed RFC 8032 TEST 3 (0xaf82).'
+            Assert-True (Test-NativeEd25519FileSignature -FilePath $msgBigPath -SignatureBytes $sigBig -PublicKeyPems @($pemKey1)) `
+                'Native Ed25519 verifier failed >1 MiB multi-chunk streaming payload.'
+
+            # 2. Tampered payload (1 bit flipped) MUST fail
+            $tamperedMsg3Path = Join-Path $edDir 'rfc8032-test3-tampered.bin'
+            [IO.File]::WriteAllBytes($tamperedMsg3Path, [byte[]]@(0xAF, 0x83))
+            Assert-True (-not (Test-NativeEd25519FileSignature -FilePath $tamperedMsg3Path -SignatureBytes $sig3 -PublicKeyPems @($pemKey3))) `
+                'Native Ed25519 verifier accepted 1-bit tampered payload.'
+
+            $tamperedBigPath = Join-Path $edDir 'multi-chunk-1mib-tampered.bin'
+            $bigBytes[$bigLen - 1] = [byte]($bigBytes[$bigLen - 1] -bxor 1)
+            [IO.File]::WriteAllBytes($tamperedBigPath, $bigBytes)
+            Assert-True (-not (Test-NativeEd25519FileSignature -FilePath $tamperedBigPath -SignatureBytes $sigBig -PublicKeyPems @($pemKey1))) `
+                'Native Ed25519 verifier accepted >1 MiB payload with 1 bit flipped in final chunk.'
+
+            # 3. Tampered signature (1 bit flipped) MUST fail
+            $badSig2 = [byte[]]$sig2.Clone()
+            $badSig2[0] = [byte]($badSig2[0] -bxor 1)
+            Assert-True (-not (Test-NativeEd25519FileSignature -FilePath $msg2Path -SignatureBytes $badSig2 -PublicKeyPems @($pemKey2))) `
+                'Native Ed25519 verifier accepted 1-bit tampered signature.'
+
+            # 4. Wrong public key MUST fail
+            Assert-True (-not (Test-NativeEd25519FileSignature -FilePath $msg2Path -SignatureBytes $sig2 -PublicKeyPems @($pemKey1))) `
+                'Native Ed25519 verifier accepted wrong public key.'
+
+            # 5. Non-canonical malleable signature (S >= L) MUST fail
+            Assert-True (-not (Test-NativeEd25519FileSignature -FilePath $msg2Path -SignatureBytes $sig2Malleable -PublicKeyPems @($pemKey2))) `
+                'Native Ed25519 verifier accepted non-canonical malleable signature (S >= L).'
+
+            # 6. Non-canonical point encodings (y >= P, and x == 0 with sign == 1) MUST fail
+            $nonCanonY = ConvertFrom-TestHex 'edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000'
+            $nonCanonXZeroSign1 = ConvertFrom-TestHex '01000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000'
+            Assert-True (-not (Test-NativeEd25519FileSignature -FilePath $msg1Path -SignatureBytes $nonCanonY -PublicKeyPems @($pemKey1))) `
+                'Native Ed25519 verifier accepted non-canonical y >= P point encoding.'
+            Assert-True (-not (Test-NativeEd25519FileSignature -FilePath $msg1Path -SignatureBytes $nonCanonXZeroSign1 -PublicKeyPems @($pemKey1))) `
+                'Native Ed25519 verifier accepted non-canonical x == 0 with sign == 1 point encoding.'
+
+            # 7. Multi-key rotation PEM bundle (valid key as key #2) MUST pass
+            Assert-True (Test-NativeEd25519FileSignature -FilePath $msg3Path -SignatureBytes $sig3 -PublicKeyPems @($pemKey1, $pemKey3)) `
+                'Native Ed25519 verifier failed multi-key rotation array with valid key as key #2.'
+
+            # 8. End-to-end Assert-ReleaseSignature through Tier 2 native verifier (raw + Base64 .sig,
+            #    multi-key rotation bundle, tampered payload/sig, wrong key, and malleable S >= L)
+            $pubSinglePath = Join-Path $edDir 'pub-key1.pem'
+            $pubKey2Path = Join-Path $edDir 'pub-key2.pem'
+            $pubRotPath = Join-Path $edDir 'pub-rotation.pem'
+            [IO.File]::WriteAllText($pubSinglePath, $pemKey1, $Utf8NoBom)
+            [IO.File]::WriteAllText($pubKey2Path, $pemKey2, $Utf8NoBom)
+            [IO.File]::WriteAllText($pubRotPath, ($pemKey1 + "`n" + $pemKey3), $Utf8NoBom)
+
+            # Raw binary .sig on >1 MiB payload
+            [IO.File]::WriteAllBytes("$msgBigPath.sig", $sigBig)
+            $env:OSCAR_RELEASE_SIGNING_PUBKEY = $pubSinglePath
+            Assert-ReleaseSignature -ZipPath $msgBigPath -WorkTmp $edWork
+
+            # Base64-encoded .sig on empty TEST 1 payload
+            [IO.File]::WriteAllText("$msg1Path.sig", ([Convert]::ToBase64String($sig1) + "`n"), $Utf8NoBom)
+            Assert-ReleaseSignature -ZipPath $msg1Path -WorkTmp $edWork
+
+            # Multi-key rotation PEM bundle (valid key is key #2)
+            [IO.File]::WriteAllBytes("$msg3Path.sig", $sig3)
+            $env:OSCAR_RELEASE_SIGNING_PUBKEY = $pubRotPath
+            Assert-ReleaseSignature -ZipPath $msg3Path -WorkTmp $edWork
+
+            # Assert-ReleaseSignature MUST throw on tampered payload
+            [IO.File]::WriteAllBytes("$tamperedMsg3Path.sig", $sig3)
+            $tamperThrew = $false
+            try { Assert-ReleaseSignature -ZipPath $tamperedMsg3Path -WorkTmp $edWork } catch { $tamperThrew = $_.Exception.Message.Contains('native RFC 8032 verifier') }
+            Assert-True $tamperThrew 'Assert-ReleaseSignature did not reject tampered payload via native RFC 8032 verifier.'
+
+            # Assert-ReleaseSignature MUST throw on tampered signature
+            [IO.File]::WriteAllBytes("$msg2Path.sig", $badSig2)
+            $env:OSCAR_RELEASE_SIGNING_PUBKEY = $pubKey2Path
+            $badSigThrew = $false
+            try { Assert-ReleaseSignature -ZipPath $msg2Path -WorkTmp $edWork } catch { $badSigThrew = $_.Exception.Message.Contains('native RFC 8032 verifier') }
+            Assert-True $badSigThrew 'Assert-ReleaseSignature did not reject 1-bit tampered signature.'
+
+            # Assert-ReleaseSignature MUST throw on wrong public key
+            [IO.File]::WriteAllBytes("$msg2Path.sig", $sig2)
+            $env:OSCAR_RELEASE_SIGNING_PUBKEY = $pubSinglePath
+            $wrongKeyThrew = $false
+            try { Assert-ReleaseSignature -ZipPath $msg2Path -WorkTmp $edWork } catch { $wrongKeyThrew = $_.Exception.Message.Contains('native RFC 8032 verifier') }
+            Assert-True $wrongKeyThrew 'Assert-ReleaseSignature did not reject wrong public key.'
+
+            # Assert-ReleaseSignature MUST throw on malleable S >= L signature
+            [IO.File]::WriteAllBytes("$msg2Path.sig", $sig2Malleable)
+            $env:OSCAR_RELEASE_SIGNING_PUBKEY = $pubKey2Path
+            $malThrew = $false
+            try { Assert-ReleaseSignature -ZipPath $msg2Path -WorkTmp $edWork } catch { $malThrew = $_.Exception.Message.Contains('native RFC 8032 verifier') }
+            Assert-True $malThrew 'Assert-ReleaseSignature did not reject malleable S >= L signature.'
+        } finally {
+            if ($null -eq $prevTestMode) { Remove-Item Env:OSCAR_UPDATE_TEST_MODE -ErrorAction SilentlyContinue } else { $env:OSCAR_UPDATE_TEST_MODE = $prevTestMode }
+            if ($null -eq $prevSkipSsl) { Remove-Item Env:OSCAR_UPDATE_SKIP_HOST_OPENSSL -ErrorAction SilentlyContinue } else { $env:OSCAR_UPDATE_SKIP_HOST_OPENSSL = $prevSkipSsl }
+            if ($null -eq $prevPubKey) { Remove-Item Env:OSCAR_RELEASE_SIGNING_PUBKEY -ErrorAction SilentlyContinue } else { $env:OSCAR_RELEASE_SIGNING_PUBKEY = $prevPubKey }
+            if ($null -eq $prevReqSigned) { Remove-Item Env:OSCAR_REQUIRE_SIGNED_UPDATES -ErrorAction SilentlyContinue } else { $env:OSCAR_REQUIRE_SIGNED_UPDATES = $prevReqSigned }
         }
     }
 
@@ -3595,6 +3760,306 @@ Write-Output "UPS monitoring: ONLINE ($Sub)"
                     Set-Item "Env:$ek" -Value $savedHaEnv[$ek]
                 }
             }
+        }
+    }
+
+    # Verify Issue #234: Windows stopped-stack host-agent quiescence (ZERO docker run
+    # across usb-backup, sandbox, update, and host-admin pollers when oscar is stopped),
+    # sandbox TTL expiry + -TargetSandbox handling while production oscar is stopped,
+    # tunnel stop-if-enabled without tunnel.env, and Stop-DeploymentOrdered sweep.
+    & {
+        $qWork = Join-Path $temporaryRoot 'stop-quiescence-234'
+        $qBin = Join-Path $qWork 'bin'
+        $qRel = Join-Path $qWork 'release'
+        $qArch = Join-Path $qWork 'oscar-storage\archive'
+        $qSbRt = Join-Path $qWork 'sandbox-runtime'
+        $qLog = Join-Path $qWork 'docker-invocations.log'
+        New-Item -ItemType Directory -Path $qBin, $qRel, $qArch, $qSbRt -Force | Out-Null
+
+        foreach ($scriptSrcPath in @($usbBackupScript, $sandboxScript, $updateScript, $hostAdminScript, $remoteAccessScript, $setupScript)) {
+            Copy-Item -LiteralPath $scriptSrcPath -Destination (Join-Path $qRel (Split-Path -Leaf $scriptSrcPath)) -Force
+        }
+        [IO.File]::WriteAllText((Join-Path $qRel '.env'), "OSCAR_VERSION=4.3.7`nOSCAR_ARCHIVE_DIR=$qArch`n", $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $qRel '.env.example'), "OSCAR_VERSION=4.3.7`n", $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $qRel 'compose.yaml'), "services:`n  oscar:`n    image: oscar:4.3.7`n", $Utf8NoBom)
+
+        $qDockerExe = Join-Path $qBin 'docker.exe'
+        Add-Type -OutputAssembly $qDockerExe -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+public static class Program {
+    public static int Main(string[] args) {
+        string logPath = Environment.GetEnvironmentVariable("OSCAR_MOCK_DOCKER_LOG");
+        if (!string.IsNullOrEmpty(logPath)) {
+            File.AppendAllText(logPath, string.Join(" ", args) + Environment.NewLine);
+        }
+        if (args.Length == 0) {
+            return 0;
+        }
+        string cmd = args[0];
+        if (cmd == "run") {
+            return 99;
+        }
+        if (cmd == "ps") {
+            var filters = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 1; i < args.Length - 1; i++) {
+                if (args[i] == "--filter" || args[i] == "-f") {
+                    filters.Add(args[i + 1]);
+                }
+            }
+            if (filters.Contains("label=com.docker.compose.project=oscar") && filters.Contains("label=com.docker.compose.service=oscar")) {
+                string cid = Environment.GetEnvironmentVariable("OSCAR_MOCK_OSCAR_CID");
+                if (!string.IsNullOrEmpty(cid)) { Console.WriteLine(cid); }
+                return 0;
+            }
+            if (filters.Contains("label=com.docker.compose.project=oscar") && filters.Contains("label=com.docker.compose.service=tunnel")) {
+                string cid = Environment.GetEnvironmentVariable("OSCAR_MOCK_TUNNEL_CID");
+                if (!string.IsNullOrEmpty(cid)) { Console.WriteLine(cid); }
+                return 0;
+            }
+            if (filters.Contains("label=com.docker.compose.project=oscar-sandbox") && filters.Contains("label=com.docker.compose.service=gateway")) {
+                string cid = Environment.GetEnvironmentVariable("OSCAR_MOCK_SANDBOX_GW_CID");
+                if (!string.IsNullOrEmpty(cid)) { Console.WriteLine(cid); }
+                return 0;
+            }
+            if (filters.Contains("label=com.docker.compose.project=oscar-sandbox") && filters.Contains("label=com.docker.compose.service=oscar")) {
+                string cid = Environment.GetEnvironmentVariable("OSCAR_MOCK_SANDBOX_OSCAR_CID");
+                if (!string.IsNullOrEmpty(cid)) { Console.WriteLine(cid); }
+                return 0;
+            }
+            if (filters.Contains("label=com.docker.compose.project=oscar") && filters.Contains("status=running")) {
+                string raw = Environment.GetEnvironmentVariable("OSCAR_MOCK_PROJECT_CIDS");
+                if (!string.IsNullOrEmpty(raw)) {
+                    foreach (string part in raw.Split(',')) {
+                        string trimmed = part.Trim();
+                        if (trimmed.Length > 0) { Console.WriteLine(trimmed); }
+                    }
+                }
+                return 0;
+            }
+            return 0;
+        }
+        return 0;
+    }
+}
+'@
+
+        $savedQEnv = @{
+            PATH                                 = $env:PATH
+            OSCAR_MOCK_DOCKER_LOG                = $env:OSCAR_MOCK_DOCKER_LOG
+            OSCAR_MOCK_OSCAR_CID                 = $env:OSCAR_MOCK_OSCAR_CID
+            OSCAR_MOCK_TUNNEL_CID                = $env:OSCAR_MOCK_TUNNEL_CID
+            OSCAR_MOCK_SANDBOX_GW_CID            = $env:OSCAR_MOCK_SANDBOX_GW_CID
+            OSCAR_MOCK_SANDBOX_OSCAR_CID         = $env:OSCAR_MOCK_SANDBOX_OSCAR_CID
+            OSCAR_MOCK_PROJECT_CIDS              = $env:OSCAR_MOCK_PROJECT_CIDS
+            OSCAR_USB_BACKUP_ALLOW_NONADMIN      = $env:OSCAR_USB_BACKUP_ALLOW_NONADMIN
+            OSCAR_UPDATE_ALLOW_NONADMIN          = $env:OSCAR_UPDATE_ALLOW_NONADMIN
+            OSCAR_HOST_ADMIN_ALLOW_NONADMIN      = $env:OSCAR_HOST_ADMIN_ALLOW_NONADMIN
+            OSCAR_HOST_ADMIN_CONTROL_DIR         = $env:OSCAR_HOST_ADMIN_CONTROL_DIR
+            OSCAR_SANDBOX_RUNTIME_DIR            = $env:OSCAR_SANDBOX_RUNTIME_DIR
+            OSCAR_SANDBOX_NOW_EPOCH              = $env:OSCAR_SANDBOX_NOW_EPOCH
+            OSCAR_REMOTE_ACCESS_TEST_ALLOW       = $env:OSCAR_REMOTE_ACCESS_TEST_ALLOW
+            OSCAR_STOP_PROJECT_SWEEP_TEST_ALLOW  = $env:OSCAR_STOP_PROJECT_SWEEP_TEST_ALLOW
+        }
+        try {
+            $env:PATH = "$qBin;$($savedQEnv.PATH)"
+            $env:OSCAR_MOCK_DOCKER_LOG = $qLog
+            $env:OSCAR_MOCK_OSCAR_CID = ''
+            $env:OSCAR_MOCK_TUNNEL_CID = ''
+            $env:OSCAR_MOCK_SANDBOX_GW_CID = ''
+            $env:OSCAR_MOCK_SANDBOX_OSCAR_CID = ''
+            $env:OSCAR_MOCK_PROJECT_CIDS = ''
+            $env:OSCAR_USB_BACKUP_ALLOW_NONADMIN = '1'
+            $env:OSCAR_UPDATE_ALLOW_NONADMIN = '1'
+            $env:OSCAR_HOST_ADMIN_ALLOW_NONADMIN = '1'
+            Remove-Item Env:OSCAR_HOST_ADMIN_CONTROL_DIR -ErrorAction SilentlyContinue
+            $env:OSCAR_SANDBOX_RUNTIME_DIR = $qSbRt
+
+            $agentChecks = @(
+                @{ Name = 'oscar-usb-backup.ps1'; Args = @('agent-tick', '-StatusOnly') },
+                @{ Name = 'oscar-sandbox.ps1';    Args = @('poll-bridge') },
+                @{ Name = 'oscar-update.ps1';     Args = @('poll-bridge') },
+                @{ Name = 'oscar-host-admin.ps1'; Args = @('process-once') }
+            )
+            foreach ($ac in $agentChecks) {
+                if (Test-Path -LiteralPath $qLog) { Remove-Item -LiteralPath $qLog -Force }
+                $proc = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList (@(
+                    '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', (Join-Path $qRel $ac.Name)) + $ac.Args) -Wait -PassThru -WindowStyle Hidden
+                Assert-True ($proc.ExitCode -eq 0) "$($ac.Name) ($($ac.Args -join ' ')) exited $($proc.ExitCode) while oscar was stopped."
+                $lines = @(if (Test-Path -LiteralPath $qLog) { [IO.File]::ReadAllLines($qLog) })
+                Assert-True ($lines.Count -ge 1 -and (@($lines | Where-Object { $_ -match '^ps --quiet --filter label=com\.docker\.compose\.project=oscar --filter label=com\.docker\.compose\.service=oscar --filter status=running$' }).Count -ge 1)) `
+                    "$($ac.Name) did not probe running oscar container via exact docker ps label/status filters: $($lines -join '; ')"
+                Assert-True (@($lines | Where-Object { $_ -match '^run(\s|$)' }).Count -eq 0) `
+                    "$($ac.Name) spawned an ephemeral docker run container while oscar was stopped: $($lines -join '; ')"
+                Assert-True (@($lines | Where-Object { $_ -match '^compose(\s|$)' }).Count -eq 0) `
+                    "$($ac.Name) invoked docker compose during idle stopped-stack poll: $($lines -join '; ')"
+            }
+
+            # Sandbox running while production oscar is stopped: -TargetSandbox exec works, expiry triggers, ZERO docker run
+            $sbMetaFile = Join-Path $qSbRt 'sandbox.meta'
+            [IO.File]::WriteAllText($sbMetaFile, "HTTPS_PORT=8444`nTTL_MINUTES=120`nSTARTED_EPOCH=1999990000`nEXPIRES_EPOCH=2000000000`nEXPIRES_AT=2033-05-18T03:33:20Z`n", $Utf8NoBom)
+            $env:OSCAR_MOCK_SANDBOX_GW_CID = 'sb-gw-1'
+            $env:OSCAR_MOCK_SANDBOX_OSCAR_CID = 'sb-oscar-1'
+            $env:OSCAR_SANDBOX_NOW_EPOCH = '1999995000'
+            if (Test-Path -LiteralPath $qLog) { Remove-Item -LiteralPath $qLog -Force }
+            $sbActiveProc = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', (Join-Path $qRel 'oscar-sandbox.ps1'), 'poll-bridge') -Wait -PassThru -WindowStyle Hidden
+            Assert-True ($sbActiveProc.ExitCode -eq 0) "oscar-sandbox.ps1 poll-bridge exited $($sbActiveProc.ExitCode) with sandbox active and prod oscar stopped."
+            $sbActiveLines = @(if (Test-Path -LiteralPath $qLog) { [IO.File]::ReadAllLines($qLog) })
+            Assert-True (@($sbActiveLines | Where-Object { $_ -match '^run(\s|$)' }).Count -eq 0) `
+                "oscar-sandbox.ps1 spawned docker run while prod oscar was stopped and sandbox was active: $($sbActiveLines -join '; ')"
+            Assert-True (@($sbActiveLines | Where-Object { $_ -match '^exec .*sb-oscar-1' }).Count -ge 1) `
+                "oscar-sandbox.ps1 did not exec into active sandbox container (-TargetSandbox): $($sbActiveLines -join '; ')"
+
+            $env:OSCAR_SANDBOX_NOW_EPOCH = '2000000100'
+            if (Test-Path -LiteralPath $qLog) { Remove-Item -LiteralPath $qLog -Force }
+            $sbExpProc = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', (Join-Path $qRel 'oscar-sandbox.ps1'), 'poll-bridge') -Wait -PassThru -WindowStyle Hidden
+            Assert-True ($sbExpProc.ExitCode -eq 0) "oscar-sandbox.ps1 expired poll-bridge exited $($sbExpProc.ExitCode)."
+            Assert-True (-not (Test-Path -LiteralPath $sbMetaFile)) 'oscar-sandbox.ps1 did not enforce TTL expiry when production oscar was stopped.'
+            $sbExpLines = @(if (Test-Path -LiteralPath $qLog) { [IO.File]::ReadAllLines($qLog) })
+            Assert-True (@($sbExpLines | Where-Object { $_ -match '^run(\s|$)' }).Count -eq 0) `
+                "oscar-sandbox.ps1 spawned docker run while enforcing sandbox expiry with prod oscar stopped: $($sbExpLines -join '; ')"
+
+            # oscar-remote-access.ps1 stop-if-enabled must stop running tunnel container even when tunnel.env is absent
+            $env:OSCAR_MOCK_SANDBOX_GW_CID = ''
+            $env:OSCAR_MOCK_SANDBOX_OSCAR_CID = ''
+            $env:OSCAR_REMOTE_ACCESS_TEST_ALLOW = '1'
+            $env:OSCAR_MOCK_TUNNEL_CID = 'cid-tunnel-no-env'
+            if (Test-Path -LiteralPath $qLog) { Remove-Item -LiteralPath $qLog -Force }
+            $raStopProc = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', (Join-Path $qRel 'oscar-remote-access.ps1'), 'stop-if-enabled') -Wait -PassThru -WindowStyle Hidden
+            Assert-True ($raStopProc.ExitCode -eq 0) "oscar-remote-access.ps1 stop-if-enabled exited $($raStopProc.ExitCode)."
+            $raLines = @(if (Test-Path -LiteralPath $qLog) { [IO.File]::ReadAllLines($qLog) })
+            Assert-True (@($raLines | Where-Object { $_ -ceq 'stop cid-tunnel-no-env' }).Count -eq 1) `
+                "oscar-remote-access.ps1 stop-if-enabled did not stop running tunnel container when tunnel.env was absent: $($raLines -join '; ')"
+
+            # Stop-DeploymentOrdered must sweep any remaining running com.docker.compose.project=oscar containers
+            $env:OSCAR_STOP_PROJECT_SWEEP_TEST_ALLOW = '1'
+            $env:OSCAR_MOCK_TUNNEL_CID = 'cid-tunnel-ordered'
+            $env:OSCAR_MOCK_PROJECT_CIDS = 'cid-leftover-a,cid-leftover-b'
+            if (Test-Path -LiteralPath $qLog) { Remove-Item -LiteralPath $qLog -Force }
+            $sweepOrder = & {
+                . (Join-Path $qRel 'oscar-setup.ps1') -Command help | Out-Null
+                $captured = New-Object System.Collections.Generic.List[string]
+                function Invoke-Compose([string[]]$Arguments) {
+                    [void]$captured.Add([string]::Join(' ', $Arguments))
+                }
+                Stop-DeploymentOrdered
+                [string]::Join(';', $captured)
+            }
+            Assert-True ($sweepOrder -ceq 'stop gateway;stop oscar;stop postgres') "Stop-DeploymentOrdered altered compose stop order: $sweepOrder"
+            $sweepLines = @(if (Test-Path -LiteralPath $qLog) { [IO.File]::ReadAllLines($qLog) })
+            Assert-True (@($sweepLines | Where-Object { $_ -ceq 'stop cid-tunnel-ordered' }).Count -eq 1) `
+                "Stop-DeploymentOrdered did not stop tunnel container via remote-access stop-if-enabled: $($sweepLines -join '; ')"
+            Assert-True (@($sweepLines | Where-Object { $_ -ceq 'stop cid-leftover-a cid-leftover-b' }).Count -eq 1) `
+                "Stop-DeploymentOrdered did not sweep leftover running com.docker.compose.project=oscar containers: $($sweepLines -join '; ')"
+        } finally {
+            foreach ($ek in $savedQEnv.Keys) {
+                if ($null -eq $savedQEnv[$ek]) {
+                    Remove-Item "Env:$ek" -ErrorAction SilentlyContinue
+                } else {
+                    Set-Item "Env:$ek" -Value $savedQEnv[$ek]
+                }
+            }
+        }
+    }
+
+    # Issue #247: Suppress oscar-tunnel-1 orphan warning during Invoke-Compose up when Remote Access is enabled
+    # without altering core service lifecycle order, failure isolation, stop quiescence, or genuine orphan warnings.
+    & {
+        $orphanRoot = Join-Path $temporaryRoot 'tunnel-orphan-awareness'
+        $orphanRel = Join-Path $orphanRoot 'release'
+        $orphanStorage = Join-Path $orphanRoot 'storage'
+        $orphanRa = Join-Path $orphanStorage 'remote-access'
+        New-Item -ItemType Directory -Force -Path $orphanRel, (Join-Path $orphanStorage 'archive'), (Join-Path $orphanRa 'state') | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'dist\release\compose.yaml') -Destination (Join-Path $orphanRel 'compose.yaml')
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'dist\release\compose.tunnel.yaml') -Destination (Join-Path $orphanRel 'compose.tunnel.yaml')
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'dist\release\.env.example') -Destination (Join-Path $orphanRel '.env.example')
+        Copy-Item -LiteralPath $setupScript -Destination (Join-Path $orphanRel 'oscar-setup.ps1')
+        Copy-Item -LiteralPath $storageScript -Destination (Join-Path $orphanRel 'oscar-storage.ps1')
+        [IO.File]::WriteAllText((Join-Path $orphanRel '.env'), "OSCAR_VERSION=4.3.8`nOSCAR_ARCHIVE_DIR=$(Join-Path $orphanStorage 'archive')`n", $Utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path $orphanRa 'tunnel-auth-key.txt'), '', $Utf8NoBom)
+        $tunnelEnvPath = Join-Path $orphanRa 'tunnel.env'
+
+        foreach ($probe in @(
+            @{ Name = 'setup'; Script = (Join-Path $orphanRel 'oscar-setup.ps1') },
+            @{ Name = 'storage'; Script = (Join-Path $orphanRel 'oscar-storage.ps1') }
+        )) {
+            $runProbe = {
+                param([string]$ScriptPath, [string]$Mode, [string[]]$ComposeArgs)
+                $captured = $null
+                & {
+                    if ($Mode -ceq 'setup') {
+                        . $ScriptPath -Command help | Out-Null
+                        function Assert-DeploymentPathsSafe {}
+                        function Assert-ManagedEnvironmentBindings {}
+                    } else {
+                        . $ScriptPath -Command help | Out-Null
+                    }
+                    function Invoke-External([string]$FilePath, [string[]]$Arguments) {
+                        $script:CapturedCall = @{
+                            Args   = ($Arguments -join ' ')
+                            RpId   = [string]$env:OSCAR_WEBAUTHN_RP_ID
+                            Domain = [string]$env:TUNNEL_DOMAIN
+                            Svc    = [string]$env:TUNNEL_SERVICE
+                            Key    = [string]$env:TUNNEL_AUTH_KEY_FILE
+                            State  = [string]$env:TUNNEL_STATE_DIR
+                        }
+                    }
+                    Invoke-Compose $ComposeArgs
+                    return $script:CapturedCall
+                }
+            }
+
+            # Case A: tunnel.env absent -> compose.yaml only, no core-service suffix
+            if (Test-Path -LiteralPath $tunnelEnvPath) { Remove-Item -LiteralPath $tunnelEnvPath -Force }
+            $res = & $runProbe $probe.Script $probe.Name @('up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')
+            Assert-True (-not $res.Args.Contains('compose.tunnel.yaml') -and -not $res.Args.Contains('postgres oscar gateway') -and [string]::IsNullOrEmpty($res.RpId)) `
+                "[$($probe.Name)] tunnel-absent start unexpectedly included tunnel overlay: $($res.Args)"
+
+            # Case B: TUNNEL_ENABLED=false -> compose.yaml only
+            [IO.File]::WriteAllLines($tunnelEnvPath, @(
+                'TUNNEL_ENABLED=false',
+                'TUNNEL_DOMAIN=hub.example.org',
+                'TUNNEL_SERVICE=site-alpha',
+                'TUNNEL_LOGIN_URL=https://vpn.hub.example.org',
+                "TUNNEL_AUTH_KEY_FILE=$((Join-Path $orphanRa 'tunnel-auth-key.txt') -replace '\\', '/')",
+                "TUNNEL_STATE_DIR=$((Join-Path $orphanRa 'state') -replace '\\', '/')"
+            ), $Utf8NoBom)
+            $res = & $runProbe $probe.Script $probe.Name @('up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')
+            Assert-True (-not $res.Args.Contains('compose.tunnel.yaml') -and -not $res.Args.Contains('postgres oscar gateway') -and [string]::IsNullOrEmpty($res.RpId)) `
+                "[$($probe.Name)] tunnel-disabled start unexpectedly included tunnel overlay: $($res.Args)"
+
+            # Case C: TUNNEL_ENABLED=true -> includes compose.tunnel.yaml, sets tunnel env vars, and targets core services only
+            [IO.File]::WriteAllLines($tunnelEnvPath, @(
+                'TUNNEL_ENABLED=true',
+                'TUNNEL_DOMAIN=hub.example.org',
+                'TUNNEL_SERVICE=site-alpha',
+                'TUNNEL_LOGIN_URL=https://vpn.hub.example.org',
+                "TUNNEL_AUTH_KEY_FILE=$((Join-Path $orphanRa 'tunnel-auth-key.txt') -replace '\\', '/')",
+                "TUNNEL_STATE_DIR=$((Join-Path $orphanRa 'state') -replace '\\', '/')"
+            ), $Utf8NoBom)
+            $res = & $runProbe $probe.Script $probe.Name @('up', '--detach', '--no-build', '--pull', 'never', '--wait', '--wait-timeout', '240')
+            Assert-True ($res.Args.Contains('compose.tunnel.yaml') -and $res.Args.EndsWith('up --detach --no-build --pull never --wait --wait-timeout 240 postgres oscar gateway') -and $res.RpId -ceq 'hub.example.org' -and $res.Domain -ceq 'hub.example.org' -and $res.Svc -ceq 'site-alpha') `
+                "[$($probe.Name)] tunnel-enabled start did not include tunnel overlay + core services: $($res.Args) (RpId=$($res.RpId), Domain=$($res.Domain), Svc=$($res.Svc))"
+
+            # Case D: explicit single-service up (e.g., refresh-tls gateway) preserves explicit target
+            $res = & $runProbe $probe.Script $probe.Name @('up', '--detach', '--force-recreate', '--no-deps', '--no-build', '--pull', 'never', '--wait', 'gateway')
+            Assert-True ($res.Args.Contains('compose.tunnel.yaml') -and $res.Args.EndsWith('up --detach --force-recreate --no-deps --no-build --pull never --wait gateway') -and -not $res.Args.Contains('postgres oscar gateway')) `
+                "[$($probe.Name)] tunnel-enabled single-service up altered service list: $($res.Args)"
+
+            # Case E: non-up commands (config --images, stop gateway) stay strictly on compose.yaml
+            $res = & $runProbe $probe.Script $probe.Name @('config', '--images')
+            Assert-True (-not $res.Args.Contains('compose.tunnel.yaml')) "[$($probe.Name)] config --images must not include compose.tunnel.yaml: $($res.Args)"
+            $res = & $runProbe $probe.Script $probe.Name @('stop', 'gateway')
+            Assert-True (-not $res.Args.Contains('compose.tunnel.yaml')) "[$($probe.Name)] compose stop must not include compose.tunnel.yaml: $($res.Args)"
         }
     }
 
