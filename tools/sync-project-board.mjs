@@ -388,11 +388,33 @@ const BOARD_ITEMS = [
     { repo: 'ORNL/oscar', kind: 'pr', number: 253, targetColumn: 'Done' },
     { repo: 'ORNL/oscar', kind: 'pr', number: 254, targetColumn: 'Done' },
 
-    // Open Backlog / Planned (Milestone #15 — v4.3.10 / v4.4.0)
+    // Incorporated (Milestone #16 — v4.4.0 Gelato: SCADA-Grade Unattended Field Robustness, Flat-Dir Sharding & Hands-Off Windows Runtime)
     { repo: 'ORNL/oscar', kind: 'pr', number: 227, targetColumn: 'Todo' },
     { repo: 'ORNL/oscar', kind: 'pr', number: 228, targetColumn: 'Todo' },
     { repo: 'ORNL/oscar', kind: 'pr', number: 229, targetColumn: 'Todo' },
-    { repo: 'ORNL/oscar', kind: 'issue', number: 248, targetColumn: 'Todo' },
+    { repo: 'ORNL/osh-core', kind: 'pr', number: 21, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-addons', kind: 'pr', number: 46, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 150, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 151, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 152, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 136, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 137, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 138, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 111, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 112, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 113, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 262, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 263, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 264, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 265, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'issue', number: 248, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'issue', number: 255, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'issue', number: 256, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'issue', number: 257, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'issue', number: 258, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'issue', number: 259, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'issue', number: 260, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'issue', number: 261, targetColumn: 'Done' },
 ];
 
 function ghGraphql(query, variables = {}) {
