@@ -1299,3 +1299,62 @@ cd /opt/oscar/oscar-4.3.9-mjd948.1 && bash oscar.sh start
 ```
 Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.3.9-mjd948.1 dir
 and run `systemctl daemon-reload`.
+
+## Update to 4.4.4 (ORNL merge, nightly job): live deployment (2026-12-11)
+The live build before this was `/opt/oscar/oscar-4.4.1-mjd948.1` (tag `v4.4.1-mjd948.1`); `main` already
+contained it in every repo. ORNL 4.4.4 (Gelato) brings 4.4.2 and 4.4.3 with it and upgrades any 4.x in place. Linux
+changes: single-pass streaming backup creation/verification with the compiled `oscar-tar-validate` tar-header
+validator (`#277`), allowlisted `< 15 MiB` daily-journal confirmation, and the `/lane-view` SWR chart-blanking fix
+on live 1 Hz lanes (`ORNL/oscar-viewer#145`). 4.4.2/4.4.3 are mostly Windows/WSL (VHDX, cancelable compaction) plus
+base-image refreshes and a dev-only `css-what` override. No `.env` keys changed except `OSCAR_VERSION`.
+
+**New in 4.4.4's `oscar.sh upgrade`:** after a successful upgrade it now runs `oscar-update.sh prune-after-upgrade`,
+which `rm -rf`s every sibling `/opt/oscar/oscar-*` release dir except the newest-by-mtime one
+(`OSCAR_KEEP_PRIOR_RELEASES=1`) and deletes their `oscar*` image tags. That is stricter than this plan's
+"keep live + 2 rollbacks", so both the rehearsal and the live upgrade ran with ORNL's opt-out
+`OSCAR_UPDATE_SKIP_PRUNE=1` and the usual cleanup below did the pruning. Future runs need the same variable (or
+`OSCAR_KEEP_PRIOR_RELEASES=2` in `.env`).
+
+- **Pins:** parent `nightly/v4.4.4` (merge of `v4.4.4`; only the submodule pointers conflicted), osh-core `3c1b0ac0`
+  (unchanged; already contains ORNL's `22e8cf36`), modules `1f7f9fe5` (merge of ORNL `f22caefb`, clean), viewer
+  `2b22d025` (merge of ORNL `835f8592`, clean), osh-addons `69e0870a`, video-guides `ec23a3f` (unchanged). Every line
+  our side added since the merge base is still present after the merge in every repo (no silent loss).
+- **Release:** `oscar-4.4.4-mjd948.1.zip`, SHA-256 `1fe1c2c5de44e40d…`.
+- **Checks before the build:** viewer lint/tsc, 598/598 component tests (70 specs), build; phone contract check OK
+  (7 tests); release metadata + 4 node tests; gradle modules/osh-core/RS-350 920 (18 skipped) with the root-only
+  `HostAdminBridgeAndServletTest > rejectsOversizedFilesAndCleansUpSecretsOnWriteFailure`; PostGIS 170 with the 7
+  root-only failures plus the 2 knock-ons (`backgroundOperation…`, `readSessionPool…`), which pass alone. All 10 fail
+  identically on a clean ORNL v4.4.4 checkout. PostGIS tiered 107/107 (on `oscar-postgis:4.4.1`).
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.4.1-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video, Patrol 1 moving) | |
+| stop, snapshot, `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` | healthy on 4.4.4; disk peak 64 % | 6 s + 1 s (103 MB) + 100 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass (routes 29/29) | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded (one RS-350 WebID-attach NPE at start, as before) | |
+| rollback: stop, restore, start 4.4.1-mjd948.1 | healthy, new occupancies, 0 ERROR | 6 s + 0 s + 60 s |
+
+**Live:** `/opt/oscar/oscar-4.4.4-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/
+`secrets/`/`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled,
+`OSCAR_GUI_UPDATE=disabled`, `OSCAR_KEEP_PRIOR_RELEASES=1` kept). New version, so no re-tagging. Images pre-built
+beside live. `config.json` saved to `/opt/oscar/snapshots/config.json.pre-v4.4.4-mjd948.1`.
+Outage 08:28:39–08:32:51 UTC (252 s): `oscar.sh stop` 7 s, snapshot `/opt/oscar/snapshots/pre-v4.4.4-mjd948.1`
+31 s (771 MB), `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` 214 s. The upgrade re-pointed the host-admin,
+host-health, sandbox and usb-backup agent/status units itself.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before
+(4 portal lanes online with video; Patrol 1 offline before and after, its site simulator is down);
+`check-event-log-paging`, `check-gateway-routes` 29/29 and `archive verify` pass; 0 "mutable and immutable"; lane
+status records written after the start (08:30:30 UTC). The only ERROR lines are Patrol 1's RS-350 retrying its
+offline site simulator (plus its WebID subscription failing once for the same reason).
+
+**Rollback** (only together with the snapshot; anything recorded on 4.4.4 since 08:32 is lost):
+```bash
+cd /opt/oscar/oscar-4.4.4-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.4.4-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.4.1-mjd948.1 && bash oscar.sh start
+```
+Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.4.1-mjd948.1 dir
+and run `systemctl daemon-reload`.
