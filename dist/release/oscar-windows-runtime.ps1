@@ -10,8 +10,8 @@ Set-StrictMode -Version 2.0
 $script:OscarRuntimeUtf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Initialize-OscarRuntimeNativeMethods {
-    if ('OscarWindowsRuntimeNative' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    if (-not ('OscarWindowsRuntimeNative' -as [type])) {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class OscarWindowsRuntimeNative {
@@ -19,6 +19,54 @@ public static class OscarWindowsRuntimeNative {
     public static extern bool MoveFileEx(string existingName, string newName, uint flags);
 }
 '@
+    }
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and (-not ('OscarWindowsFileSizeNative' -as [type]))) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class OscarWindowsFileSizeNative {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint GetCompressedFileSizeW(string lpFileName, out uint lpFileSizeHigh);
+
+    public static long TryGetPhysicalFileBytes(string path) {
+        if (string.IsNullOrWhiteSpace(path)) { return -1L; }
+        uint high = 0;
+        uint low = GetCompressedFileSizeW(path, out high);
+        if (low == 0xFFFFFFFFu && Marshal.GetLastWin32Error() != 0) {
+            return -1L;
+        }
+        return ((long)high << 32) | (long)low;
+    }
+}
+'@
+    }
+}
+
+function Get-OscarFilePhysicalBytes([string]$FilePath, [int64]$FallbackLength = -1L) {
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or (-not (Test-Path -LiteralPath $FilePath -PathType Leaf))) {
+        return $(if ($FallbackLength -ge 0L) { $FallbackLength } else { $null })
+    }
+    $resolvedFallback = $FallbackLength
+    if ($resolvedFallback -lt 0L) {
+        try {
+            $fi = Get-Item -LiteralPath $FilePath -Force -ErrorAction Stop
+            $resolvedFallback = [int64]$fi.Length
+        } catch {
+            $resolvedFallback = -1L
+        }
+    }
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        try {
+            Initialize-OscarRuntimeNativeMethods
+            if ('OscarWindowsFileSizeNative' -as [type]) {
+                $phys = [OscarWindowsFileSizeNative]::TryGetPhysicalFileBytes($FilePath)
+                if ($phys -ge 0L) {
+                    return [int64]$phys
+                }
+            }
+        } catch {}
+    }
+    return $(if ($resolvedFallback -ge 0L) { $resolvedFallback } else { $null })
 }
 
 function Assert-OscarRuntimeNoReparse([string]$CandidatePath) {
@@ -740,7 +788,9 @@ function Merge-WslConfigIniContent {
         [System.Collections.IDictionary]$Wsl2Values = @{},
         [System.Collections.IDictionary]$ExperimentalValues = @{},
         [string[]]$AlwaysEnsureWsl2Keys = @(),
-        [string[]]$AlwaysEnsureExperimentalKeys = @('sparseVhd', 'autoMemoryReclaim'),
+        [string[]]$AlwaysEnsureExperimentalKeys = @('autoMemoryReclaim'),
+        [string[]]$RemoveWsl2Keys = @(),
+        [string[]]$RemoveExperimentalKeys = @(),
         [bool]$ForceOverride = $false
     )
     $rawLines = if ([string]::IsNullOrEmpty($ExistingContent)) {
@@ -838,6 +888,31 @@ function Merge-WslConfigIniContent {
         }
     }
 
+    $applySectionRemovals = {
+        param([string]$SecName, [string[]]$RemoveKeys)
+        if ($null -eq $RemoveKeys -or $RemoveKeys.Count -eq 0) { return }
+        if (-not $sectionLines.ContainsKey($SecName)) { return }
+        $removeSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($rk in @($RemoveKeys)) {
+            if (-not [string]::IsNullOrWhiteSpace($rk)) { [void]$removeSet.Add($rk) }
+        }
+        if ($removeSet.Count -eq 0) { return }
+        $linesList = $sectionLines[$SecName]
+        for ($li = $linesList.Count - 1; $li -ge 0; $li--) {
+            $t = $linesList[$li].Trim()
+            if ([string]::IsNullOrWhiteSpace($t) -or $t.StartsWith('#') -or $t.StartsWith(';')) { continue }
+            $eq = $t.IndexOf('=')
+            if ($eq -gt 0) {
+                $k = $t.Substring(0, $eq).Trim()
+                if ($removeSet.Contains($k)) {
+                    $linesList.RemoveAt($li)
+                }
+            }
+        }
+    }
+
+    & $applySectionRemovals 'wsl2' $RemoveWsl2Keys
+    & $applySectionRemovals 'experimental' $RemoveExperimentalKeys
     & $applySectionMerge 'wsl2' $Wsl2Values $AlwaysEnsureWsl2Keys
     & $applySectionMerge 'experimental' $ExperimentalValues $AlwaysEnsureExperimentalKeys
 
@@ -1022,20 +1097,40 @@ function Get-OscarActiveVhdxInfo {
             WslDistro = $effDistro
         }
     }
+    $physBytes = Get-OscarFilePhysicalBytes $bestFile.FullName ([int64]$bestFile.Length)
     return [pscustomobject]@{
         Found     = $true
         Path      = $bestFile.FullName
-        Bytes     = [int64]$bestFile.Length
-        SizeBytes = [int64]$bestFile.Length
+        Bytes     = [int64]$physBytes
+        SizeBytes = [int64]$physBytes
         Sparse    = (Test-OscarVhdxSparseFlag $bestFile.FullName)
         Runtime   = $effRuntime
         WslDistro = $effDistro
     }
 }
 
+function Remove-StaleVhdxPendingMarker {
+    $progData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { $env:ProgramData } else { 'C:\ProgramData' }
+    $markerPath = [System.IO.Path]::Combine($progData, 'OSCAR', 'compact-docker-vhdx.pending')
+    try {
+        $item = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($item -and (-not $item.PSIsContainer) -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+            Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+            return $true
+        }
+    } catch {}
+    return $false
+}
+
 function Get-OscarWslInodeStats {
     param([string]$ManifestPath = '')
-    $empty = [pscustomobject]@{ UsedPct = $null; UsedCount = $null; TotalCount = $null }
+    $empty = [pscustomobject]@{
+        UsedPct        = $null
+        UsedCount      = $null
+        TotalCount     = $null
+        Ext4UsedBytes  = $null
+        Ext4TotalBytes = $null
+    }
     try {
         $rt = Get-OscarWindowsRuntime -ManifestPath $ManifestPath
         $wslExe = Join-Path $env:SystemRoot 'System32\wsl.exe'
@@ -1046,7 +1141,8 @@ function Get-OscarWslInodeStats {
         if ($runningRes.TimedOut -or $runningRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($runningRes.StdOut)) {
             return $empty
         }
-        $runningDistros = @($runningRes.StdOut -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $cleanRunning = $runningRes.StdOut.Replace([string][char]0, '').Replace([string][char]0xFEFF, '')
+        $runningDistros = @($cleanRunning -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
         $targetDistro = if ($rt.Runtime -ceq 'wsl-native') { $rt.WslDistro } else { 'docker-desktop' }
         $isRunning = $false
         foreach ($d in $runningDistros) {
@@ -1057,21 +1153,53 @@ function Get-OscarWslInodeStats {
         }
         if (-not $isRunning) { return $empty }
 
-        $dfTarget = if ($rt.Runtime -ceq 'wsl-native') { '/var/lib/docker' } else { '/' }
-        $dfRes = Invoke-OscarProcessDirect -FileName $wslExe -Arguments @('-d', $targetDistro, '--', 'sh', '-c', "df -P -i $dfTarget 2>/dev/null || df -P -i /") -TimeoutMs 5000
+        # Quote-free, awk-free, variable-free POSIX df command (GNU coreutils + BusyBox safe)
+        $shCmd = if ($rt.Runtime -ceq 'wsl-native') {
+            'echo INODE; (df -P -i /var/lib/docker 2>/dev/null || df -P -i /); echo BLOCK; (df -P -k /var/lib/docker 2>/dev/null || df -P -k /)'
+        } else {
+            'echo INODE; df -P -i /; echo BLOCK; df -P -k /'
+        }
+        $dfRes = Invoke-OscarProcessDirect -FileName $wslExe -Arguments @('-d', $targetDistro, '-u', 'root', '--', 'sh', '-c', $shCmd) -TimeoutMs 5000
         if ($dfRes.TimedOut -or $dfRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($dfRes.StdOut)) {
             return $empty
         }
-        $lines = @($dfRes.StdOut -split '\r?\n' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        if ($lines.Count -lt 2) { return $empty }
-        $cols = @($lines[1].Trim() -split '\s+')
-        if ($cols.Count -ge 5 -and $cols[1] -match '^\d+$' -and $cols[2] -match '^\d+$') {
-            $total = [int64]$cols[1]
-            $used = [int64]$cols[2]
-            if ($total -gt 0) {
-                $pct = [Math]::Round(([double]$used / [double]$total) * 100.0, 2)
-                return [pscustomobject]@{ UsedPct = $pct; UsedCount = $used; TotalCount = $total }
+        $usedPct = $null
+        $usedCount = $null
+        $totalCount = $null
+        $ext4UsedBytes = $null
+        $ext4TotalBytes = $null
+        $section = ''
+        $cleanDf = $dfRes.StdOut.Replace([string][char]0, '').Replace([string][char]0xFEFF, '')
+        foreach ($rawLine in @($cleanDf -split '\r?\n')) {
+            $line = $rawLine.Trim()
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -ceq 'INODE') { $section = 'INODE'; continue }
+            if ($line -ceq 'BLOCK') { $section = 'BLOCK'; continue }
+            if ($line -match '^Filesystem\s+') { continue }
+            $cols = @($line -split '\s+')
+            if ($section -ceq 'INODE' -and $null -eq $totalCount -and $cols.Count -ge 4 -and $cols[1] -match '^\d+$' -and $cols[2] -match '^\d+$') {
+                $tInodes = [int64]$cols[1]
+                $uInodes = [int64]$cols[2]
+                if ($tInodes -gt 0) {
+                    $totalCount = $tInodes
+                    $usedCount = $uInodes
+                    $usedPct = [Math]::Round(([double]$uInodes / [double]$tInodes) * 100.0, 2)
+                }
+            } elseif ($section -ceq 'BLOCK' -and $null -eq $ext4TotalBytes -and $cols.Count -ge 4 -and $cols[1] -match '^\d+$' -and $cols[2] -match '^\d+$') {
+                $tKib = [int64]$cols[1]
+                $uKib = [int64]$cols[2]
+                if ($tKib -gt 0) {
+                    $ext4TotalBytes = [int64]($tKib * [int64]1024)
+                    $ext4UsedBytes = [int64]($uKib * [int64]1024)
+                }
             }
+        }
+        return [pscustomobject]@{
+            UsedPct        = $usedPct
+            UsedCount      = $usedCount
+            TotalCount     = $totalCount
+            Ext4UsedBytes  = $ext4UsedBytes
+            Ext4TotalBytes = $ext4TotalBytes
         }
     } catch {}
     return $empty
@@ -1139,4 +1267,85 @@ function Exit-OscarAgentPidLock([string]$PidFile) {
             }
         }
     } catch {}
+}
+
+function Get-OscarWslKeepalivePausePath {
+    if (-not [string]::IsNullOrWhiteSpace($env:OSCAR_WSL_KEEPALIVE_PAUSE_PATH)) {
+        return [System.IO.Path]::GetFullPath($env:OSCAR_WSL_KEEPALIVE_PAUSE_PATH)
+    }
+    $progData = if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { $env:ProgramData } else { 'C:\ProgramData' }
+    return [System.IO.Path]::Combine($progData, 'OSCAR', 'wsl-keepalive.paused')
+}
+
+function Stop-OscarWslKeepaliveProcesses {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    try {
+        if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
+            $procs = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'wsl.exe'" -ErrorAction SilentlyContinue)
+            foreach ($p in $procs) {
+                if ($null -ne $p -and ([string]$p.CommandLine -match 'oscar-wsl-keepalive')) {
+                    try { Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue } catch {}
+                }
+            }
+        }
+    } catch {}
+}
+
+function Start-OscarWslKeepalive {
+    param(
+        [string]$TaskName = 'OSCAR-WSL-BootStart',
+        [bool]$ClearPause = $true,
+        [bool]$ForceRestart = $false,
+        [string]$ManifestPath = ''
+    )
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $false }
+    try {
+        $rt = Get-OscarWindowsRuntime -ManifestPath $ManifestPath
+        if ($rt.Runtime -cne 'wsl-native') { return $false }
+        $pausePath = Get-OscarWslKeepalivePausePath
+        if ($ClearPause) {
+            if (Test-Path -LiteralPath $pausePath -PathType Leaf) {
+                Remove-Item -LiteralPath $pausePath -Force -ErrorAction SilentlyContinue
+            }
+        } elseif (Test-Path -LiteralPath $pausePath -PathType Leaf) {
+            return $false
+        }
+        if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) { return $false }
+        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($null -eq $task -or [string]$task.State -eq 'Disabled') { return $false }
+        if ($ForceRestart -and [string]$task.State -eq 'Running') {
+            try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+            Stop-OscarWslKeepaliveProcesses
+            Start-Sleep -Milliseconds 300
+            $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $task -and [string]$task.State -ne 'Running') {
+            Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Stop-OscarWslKeepalive {
+    param(
+        [string]$TaskName = 'OSCAR-WSL-BootStart',
+        [bool]$SetPause = $true
+    )
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $false }
+    try {
+        if ($SetPause) {
+            $pausePath = Get-OscarWslKeepalivePausePath
+            $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+            Write-OscarAtomicUtf8File -DestinationPath $pausePath -Content "pausedAtUtc=$ts`n"
+        }
+        if (Get-Command Stop-ScheduledTask -ErrorAction SilentlyContinue) {
+            try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+        }
+        Stop-OscarWslKeepaliveProcesses
+        return $true
+    } catch {
+        return $false
+    }
 }

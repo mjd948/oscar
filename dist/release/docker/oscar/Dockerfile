@@ -2,13 +2,13 @@
 # TCP interleaved RTP sequence/FU-A corruption with physical Reolink RTSP cameras.
 FROM bluenviron/mediamtx:1.12.2@sha256:691bd1d4cef49226d1d3c86db2e9abe1fe8c7f98547cdc77d1c464637adadb6e AS mediamtx-bin
 
-FROM eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:a0862ac8790c648f6b5db8a113b9990d24fbe8e65f3c4ba8d68b0302d270c1e6 AS app-tree
+FROM eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:1e7c7628a7039379d9c207e91f9532e13cfae43482c2f5c82b6efc901a0d853f AS app-tree
 
 COPY --chown=root:root osh-node-oscar/ /opt/oscar/
 RUN find /opt/oscar -type d -exec chmod 0555 {} + \
     && find /opt/oscar -type f -exec chmod 0444 {} +
 
-FROM eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:a0862ac8790c648f6b5db8a113b9990d24fbe8e65f3c4ba8d68b0302d270c1e6
+FROM eclipse-temurin:25.0.5.1_2-jre-resolute@sha256:1e7c7628a7039379d9c207e91f9532e13cfae43482c2f5c82b6efc901a0d853f
 
 ARG OSCAR_VERSION=local
 ARG OSCAR_UID=10001
@@ -20,14 +20,17 @@ LABEL org.opencontainers.image.title="OSCAR" \
 ENV OSCAR_VERSION="${OSCAR_VERSION}"
 
 COPY --chown=root:root docker/oscar/atomic-publish.c /tmp/oscar-atomic-publish.c
+COPY --chown=root:root docker/oscar/tar-validate.c /tmp/oscar-tar-validate.c
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends curl ca-certificates tzdata pigz gcc libc6-dev \
     && gcc -O2 -Wall -Wextra -Werror -o /usr/local/bin/oscar-atomic-publish /tmp/oscar-atomic-publish.c \
+    && gcc -O2 -Wall -Wextra -Werror -o /usr/local/bin/oscar-tar-validate /tmp/oscar-tar-validate.c \
     && sha256sum /tmp/oscar-atomic-publish.c | awk '{print $1}' > /usr/local/share/oscar-atomic-publish.source.sha256 \
-    && chmod 0555 /usr/local/bin/oscar-atomic-publish \
-    && chmod 0444 /usr/local/share/oscar-atomic-publish.source.sha256 \
-    && rm -f /tmp/oscar-atomic-publish.c \
+    && sha256sum /tmp/oscar-tar-validate.c | awk '{print $1}' > /usr/local/share/oscar-tar-validate.source.sha256 \
+    && chmod 0555 /usr/local/bin/oscar-atomic-publish /usr/local/bin/oscar-tar-validate \
+    && chmod 0444 /usr/local/share/oscar-atomic-publish.source.sha256 /usr/local/share/oscar-tar-validate.source.sha256 \
+    && rm -f /tmp/oscar-atomic-publish.c /tmp/oscar-tar-validate.c \
     && apt-get purge --yes --auto-remove gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid "${OSCAR_GID}" oscar \

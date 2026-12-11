@@ -382,9 +382,10 @@ try {
         "gz_comp='gzip -1'",
         'tar --hard-dereference --exclude=''./archive''',
         'tar --hard-dereference --exclude=''./.oscar-storage-root''',
-        '-I "$gz_comp" -cf /output.tar.gz .')) {
+        '-I "$gz_comp" -cf - .',
+        'if tee /output.tar.gz; then')) {
         Assert-True ($storageSource.Contains($compressionToken)) `
-            "Windows backup creation is missing parallel pigz/gzip compression token: $compressionToken"
+            "Windows backup creation is missing parallel pigz/gzip streaming compression token: $compressionToken"
     }
     Assert-True ($storageSource.Contains('for entry in lib web rules models documentation trusted_certificates config logback.xml; do') -and
         $storageSource.Contains("--exclude='./rules' --exclude='./models' --exclude='./documentation'")) `
@@ -622,7 +623,7 @@ try {
         @($setupSource, $storageSource) |
             ForEach-Object { $_ -split "`r?`n" } |
             Where-Object { $_.Contains("'--user', '0'") -or $_.Contains("'--user', '0:0'") })
-    Assert-True ($rootHelperLines.Count -eq 18) 'Windows root-helper inventory changed unexpectedly.'
+    Assert-True ($rootHelperLines.Count -eq 17) 'Windows root-helper inventory changed unexpectedly.'
     foreach ($rootHelperLine in $rootHelperLines) {
         Assert-True ($rootHelperLine.Contains("'--workdir', '/'") ) `
             'A Windows root helper inherited an image-owned working directory.'
@@ -1055,8 +1056,12 @@ SELECT 'single quote '' and $dollar';
         New-Item -ItemType Directory -Path $BackupDirectory | Out-Null
         $calls = New-Object System.Collections.Generic.List[object]
         function Protect-DockerStorageDirectory([string]$Path, [string]$Mode) {}
+        function Protect-DockerReadableAdministratorFile([string]$Path) {}
         function Get-ComposeOutput([string[]]$Arguments) { return @('postgres') }
         function Invoke-Compose([string[]]$Arguments) {}
+        function Get-DockerShellInputOutput([string]$InputText, [string[]]$Arguments) {
+            return @('files', 'files/.dailyfile-journal', 'files/.dailyfile-journal/*', 'files/dailyfiles')
+        }
         function Invoke-DockerShellInput([string]$InputText, [string[]]$Arguments) {
             $calls.Add([pscustomobject]@{ Program = 'docker'; Arguments = @($Arguments); InputText = $InputText })
         }
@@ -1071,40 +1076,25 @@ SELECT 'single quote '' and $dollar';
         } finally {
             $BackupDirectory = $savedBackupDirectory
         }
-        Assert-True ($calls.Count -eq 5) 'Daily journal confirmation did not run volume-create, validator, extractor, Java verifier, and volume-rm steps.'
+        Assert-True ($calls.Count -eq 4) 'Daily journal confirmation did not run volume-create, single-pass validate+extract, Java verifier, and volume-rm steps.'
         $volumeCreateArgs = [string]::Join('|', $calls[0].Arguments)
-        $validatorArgs = [string]::Join('|', $calls[1].Arguments)
-        $extractorArgs = [string]::Join('|', $calls[2].Arguments)
-        $javaArgs = [string]::Join('|', $calls[3].Arguments)
-        $volumeRemoveArgs = [string]::Join('|', $calls[4].Arguments)
+        $singlePassArgs = [string]::Join('|', $calls[1].Arguments)
+        $javaArgs = [string]::Join('|', $calls[2].Arguments)
+        $volumeRemoveArgs = [string]::Join('|', $calls[3].Arguments)
         Assert-True ($volumeCreateArgs -cmatch '^volume\|create\|(oscar_journal_confirm_[0-9a-f]{32})$') `
             'Daily journal confirmation did not create an isolated Docker named volume for snapshot extraction.'
         $snapshotVolumeName = $Matches[1]
-        Assert-True ($validatorArgs.Contains('--user|0') -and
-            ([string]$calls[1].InputText).Contains('/validate-storage-archive.sh oscar-state')) `
-            'Daily journal confirmation does not validate the authenticated archive as root before extraction.'
         foreach ($required in @('--cap-drop|ALL|--cap-add|CHOWN', '--workdir|/|--user|0|--entrypoint|sh', "--volume|${snapshotVolumeName}:/snapshot")) {
-            Assert-True ($extractorArgs.Contains($required)) "Daily journal extraction is missing its constrained root ownership bridge or Docker volume mount: $required"
+            Assert-True ($singlePassArgs.Contains($required)) "Daily journal single-pass validate+extract is missing its constrained root ownership bridge or Docker volume mount: $required"
         }
-        $extractCommand = [string]$calls[2].InputText
-        Assert-True ($extractCommand.Contains('gz_dec="gzip -dc"') -and $extractCommand.Contains('gz_dec="pigz -dc"')) `
-            "Daily journal extraction does not select pigz -dc with gzip -dc fallback: $extractCommand"
-        $expectedScopedExtract = 'tar --no-same-owner -C /snapshot -I "$gz_dec" -xf /oscar-state.tar.gz --exclude=./files/videos --exclude=files/videos --exclude=./subsystem-health --exclude=subsystem-health --exclude=./extensions --exclude=extensions --exclude=./files/cargo-uff --exclude=files/cargo-uff'
-        Assert-True ($extractCommand.Contains($expectedScopedExtract)) `
-            "Daily journal extraction does not preserve the exact tar prefix and scoped exclusions: $extractCommand"
-        foreach ($excludedPath in @('./files/videos', 'files/videos', './subsystem-health', 'subsystem-health', './extensions', 'extensions', './files/cargo-uff', 'files/cargo-uff')) {
-            Assert-True ($extractCommand.Contains("--exclude=$excludedPath")) `
-                "Daily journal extraction is missing required exclusion --exclude=$excludedPath"
-        }
-        Assert-True ((-not $extractCommand.Contains('.dailyfile-journal')) -and (-not $extractCommand.Contains('dailyfiles'))) `
-            'Daily journal extraction must never exclude files/.dailyfile-journal or files/dailyfiles.'
-        $extractIndex = $extractCommand.IndexOf('tar --no-same-owner', [StringComparison]::Ordinal)
-        $directoryModeIndex = $extractCommand.IndexOf('find /snapshot -type d -exec chmod 0700', [StringComparison]::Ordinal)
-        $fileModeIndex = $extractCommand.IndexOf('find /snapshot -type f -exec chmod 0600', [StringComparison]::Ordinal)
-        $ownerIndex = $extractCommand.IndexOf('chown -R 10001:10001 /snapshot', [StringComparison]::Ordinal)
-        Assert-True ($extractIndex -ge 0 -and $directoryModeIndex -gt $extractIndex -and
-            $fileModeIndex -gt $directoryModeIndex -and $ownerIndex -gt $fileModeIndex) `
-            'Daily journal extraction does not validate modes before handing the private snapshot to UID 10001.'
+        $singlePassCommand = [string]$calls[1].InputText
+        Assert-True ($singlePassCommand.Contains('/validate-storage-archive.sh --expected-sha256') -and
+            $singlePassCommand.Contains('--extract-allowlist /extract-allowlist.txt --extract-dir /snapshot oscar-state /oscar-state.tar.gz')) `
+            "Daily journal single-pass confirmation must validate SHA-256 + structure and extract only the active allowlist: $singlePassCommand"
+        $validateIndex = $singlePassCommand.IndexOf('/validate-storage-archive.sh', [StringComparison]::Ordinal)
+        $ownerIndex = $singlePassCommand.IndexOf('find /snapshot -depth -exec chown 10001:10001 {} +', [StringComparison]::Ordinal)
+        Assert-True ($validateIndex -ge 0 -and $ownerIndex -gt $validateIndex) `
+            'Daily journal single-pass extraction does not validate before handing the private snapshot to UID 10001.'
         Assert-True ($javaArgs.Contains('--user|10001:10001|--entrypoint|java') -and
             $javaArgs.Contains("--volume|${snapshotVolumeName}:/verified-snapshot:ro")) `
             'Daily journal Java confirmation does not remain an unprivileged read-only consumer over the isolated snapshot volume.'
@@ -1389,6 +1379,79 @@ SELECT 'single quote '' and $dollar';
             $rejected = $false
             try { Confirm-ArchiveObjects } catch { $rejected = $true }
             Assert-True $rejected "PowerShell archive verification accepted a concurrent catalog $changeMode."
+        }
+    }
+
+    # Verify the compiled parallel C# catalog + SHA-256 verifier path used in production
+    # (when Resolve-ConfinedArchivePath is unmodified) against real files, bad hashes,
+    # missing objects, and directory traversal paths.
+    & {
+        $compiledRoot = Join-Path $temporaryRoot 'compiled-archive-verify'
+        $compiledDir = Join-Path $compiledRoot 'datasets\observations\date=2026-04-12\profile=raw'
+        New-Item -ItemType Directory -Path $compiledDir -Force | Out-Null
+        $gen = '12345678-1234-4234-8234-123456789abc'
+        $pqRel = "datasets/observations/date=2026-04-12/profile=raw/generation-$gen.parquet"
+        $manRel = "datasets/observations/date=2026-04-12/profile=raw/generation-$gen.manifest.json"
+        $schRel = "datasets/observations/date=2026-04-12/profile=raw/generation-$gen.schemas.json.gz"
+        $pqPath = Join-Path $compiledDir "generation-$gen.parquet"
+        $manPath = Join-Path $compiledDir "generation-$gen.manifest.json"
+        $schPath = Join-Path $compiledDir "generation-$gen.schemas.json.gz"
+        [IO.File]::WriteAllText($pqPath, "parquet-bytes`n", $Utf8NoBom)
+        [IO.File]::WriteAllText($manPath, "{}`n", $Utf8NoBom)
+        [IO.File]::WriteAllText($schPath, "schema-bytes`n", $Utf8NoBom)
+        $pqSha = (Get-FileHash -LiteralPath $pqPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $manSha = (Get-FileHash -LiteralPath $manPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $schSha = (Get-FileHash -LiteralPath $schPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $savedArchiveDir = $ArchiveDirectory
+        $ArchiveDirectory = $compiledRoot
+        try {
+            $script:CompiledVerifyMode = 'valid'
+            function Assert-Configured {}
+            function Invoke-PsqlLines([string]$Sql) { return @('1') }
+            function Test-ArchiveFilesystemRegistration([switch]$RejectPartials) {}
+            function Write-PsqlLinesToFile([string]$Sql, [string]$Path) {
+                $sep = [string][char]31
+                $rows = switch ($script:CompiledVerifyMode) {
+                    'valid' {
+                        @(
+                            "REQUIRED$sep$gen${sep}OBSERVATIONS_PARQUET${sep}1${sep}ACTIVE$sep$pqRel$sep$pqSha$sep$pqRel$sep$pqSha$sep$manRel",
+                            "REQUIRED$sep$gen${sep}GENERATION_MANIFEST${sep}1${sep}ACTIVE$sep$manRel$sep$manSha$sep$pqRel$sep$pqSha$sep$manRel",
+                            "REQUIRED$sep$gen${sep}DATASTREAM_SCHEMAS${sep}1${sep}ACTIVE$sep$schRel$sep$schSha$sep$pqRel$sep$pqSha$sep$manRel",
+                            "RELATIONAL$sep$gen${sep}ID_BLOCK_AND_SCHEMAS${sep}1${sep}MATCH${sep}1$sep$sep$pqRel$sep$pqSha$sep$manRel"
+                        )
+                    }
+                    'bad-hash' {
+                        $badSha = '0' * 64
+                        @(
+                            "REQUIRED$sep$gen${sep}OBSERVATIONS_PARQUET${sep}1${sep}ACTIVE$sep$pqRel$sep$badSha$sep$pqRel$sep$badSha$sep$manRel",
+                            "REQUIRED$sep$gen${sep}GENERATION_MANIFEST${sep}1${sep}ACTIVE$sep$manRel$sep$manSha$sep$pqRel$sep$badSha$sep$manRel",
+                            "REQUIRED$sep$gen${sep}DATASTREAM_SCHEMAS${sep}1${sep}ACTIVE$sep$schRel$sep$schSha$sep$pqRel$sep$badSha$sep$manRel",
+                            "RELATIONAL$sep$gen${sep}ID_BLOCK_AND_SCHEMAS${sep}1${sep}MATCH${sep}1$sep$sep$pqRel$sep$badSha$sep$manRel"
+                        )
+                    }
+                    'missing-file' {
+                        $missRel = "datasets/observations/date=2026-04-12/profile=raw/generation-$gen.missing"
+                        @(
+                            "ADDITIONAL$sep$gen${sep}EXTRA${sep}1${sep}ACTIVE$sep$missRel$sep$pqSha$sep$pqRel$sep$pqSha$sep$manRel"
+                        )
+                    }
+                    'traversal' {
+                        @(
+                            "ADDITIONAL$sep$gen${sep}EXTRA${sep}1${sep}ACTIVE${sep}datasets/../escape.parquet$sep$pqSha$sep$pqRel$sep$pqSha$sep$manRel"
+                        )
+                    }
+                }
+                [IO.File]::WriteAllLines($Path, $rows, $Utf8NoBom)
+            }
+            Confirm-ArchiveObjects
+            foreach ($negMode in @('bad-hash', 'missing-file', 'traversal')) {
+                $script:CompiledVerifyMode = $negMode
+                $rejected = $false
+                try { Confirm-ArchiveObjects } catch { $rejected = $true }
+                Assert-True $rejected "Compiled C# archive verifier accepted $negMode."
+            }
+        } finally {
+            $ArchiveDirectory = $savedArchiveDir
         }
     }
 
@@ -1719,29 +1782,31 @@ SELECT 'single quote '' and $dollar';
     $wslFixturePath = Join-Path $wslFixtureDir '.wslconfig'
     $createdWslCfg = Ensure-BoundedWslConfig $true $wslFixturePath
     Assert-True ($createdWslCfg.Present -and $createdWslCfg.Bounded -and $createdWslCfg.WroteFile -and
-        $createdWslCfg.SparseVhdEnabled -and $createdWslCfg.AutoMemoryReclaim -ceq 'gradual') `
-        "Ensure-BoundedWslConfig did not create a bounded .wslconfig with sparseVhd=true when absent: $($createdWslCfg.Detail)"
-    # Non-destructive INI merge (#257): preserve custom comments, sections, and operator memory/processors while adding missing sparseVhd/autoMemoryReclaim/swap.
-    [IO.File]::WriteAllText($wslFixturePath, "# operator custom comment`r`n[wsl2]`r`nmemory=10GB`r`nprocessors=5`r`n`r`n[user]`r`ncustomFlag=keep`r`n", [Text.UTF8Encoding]::new($false))
+        (-not $createdWslCfg.SparseVhdEnabled) -and $createdWslCfg.AutoMemoryReclaim -ceq 'gradual') `
+        "Ensure-BoundedWslConfig did not create a bounded non-sparse .wslconfig with autoMemoryReclaim=gradual when absent: $($createdWslCfg.Detail)"
+    # Non-destructive INI merge: preserve custom comments, sections, and operator memory/processors while stripping unsafe sparseVhd=true and ensuring autoMemoryReclaim=gradual.
+    [IO.File]::WriteAllText($wslFixturePath, "# operator custom comment`r`n[wsl2]`r`nmemory=10GB`r`nprocessors=5`r`n`r`n[experimental]`r`nsparseVhd=true`r`n`r`n[user]`r`ncustomFlag=keep`r`n", [Text.UTF8Encoding]::new($false))
     $mergedWslCfg = Ensure-BoundedWslConfig $true $wslFixturePath
     $mergedWslRaw = [IO.File]::ReadAllText($wslFixturePath)
-    Assert-True ($mergedWslCfg.Bounded -and $mergedWslCfg.WroteFile -and $mergedWslCfg.SparseVhdEnabled -and
+    Assert-True ($mergedWslCfg.Bounded -and $mergedWslCfg.WroteFile -and (-not $mergedWslCfg.SparseVhdEnabled) -and
+        (-not ($mergedWslRaw -match '(?im)^\s*sparseVhd\s*=')) -and
+        ($mergedWslRaw -match '(?im)^\s*vmIdleTimeout\s*=\s*-1\s*$') -and
         $mergedWslCfg.AutoMemoryReclaim -ceq 'gradual' -and
         $mergedWslCfg.Memory -ceq '10GB' -and $mergedWslCfg.Processors -ceq '5' -and
         $mergedWslRaw.Contains('# operator custom comment') -and $mergedWslRaw.Contains('[user]') -and $mergedWslRaw.Contains('customFlag=keep')) `
-        "Ensure-BoundedWslConfig did not non-destructively merge .wslconfig while preserving operator limits/comments/sections: $mergedWslRaw"
+        "Ensure-BoundedWslConfig did not strip unsafe sparseVhd=true while preserving operator limits/comments/sections: $mergedWslRaw"
     $idempotentWslCfg = Ensure-BoundedWslConfig $true $wslFixturePath
     Assert-True ($idempotentWslCfg.Bounded -and (-not $idempotentWslCfg.WroteFile)) `
         'Ensure-BoundedWslConfig was not idempotent on second apply run.'
-    [IO.File]::WriteAllText($wslFixturePath, "[wsl2]`r`nnetworkingMode=nat`r`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($wslFixturePath, "[wsl2]`r`nnetworkingMode=nat`r`n[experimental]`r`nsparseVhd=true`r`n", [Text.UTF8Encoding]::new($false))
     $unboundedWslCfg = Ensure-BoundedWslConfig $false $wslFixturePath
-    Assert-True ($unboundedWslCfg.Present -and -not $unboundedWslCfg.Bounded) `
-        'Ensure-BoundedWslConfig treated a memory/CPU-unbounded .wslconfig as bounded.'
+    Assert-True ($unboundedWslCfg.Present -and (-not $unboundedWslCfg.Bounded) -and $unboundedWslCfg.SparseVhdEnabled) `
+        'Ensure-BoundedWslConfig did not detect unbounded .wslconfig with unsafe sparseVhd=true.'
     $ForceWslConfig = $true
     try {
         $forcedWslCfg = Ensure-BoundedWslConfig $true $wslFixturePath
-        Assert-True ($forcedWslCfg.Bounded -and $forcedWslCfg.WroteFile -and $forcedWslCfg.SparseVhdEnabled) `
-            'Ensure-BoundedWslConfig did not rewrite an unbounded .wslconfig with sparseVhd=true under -ForceWslConfig.'
+        Assert-True ($forcedWslCfg.Bounded -and $forcedWslCfg.WroteFile -and (-not $forcedWslCfg.SparseVhdEnabled) -and $forcedWslCfg.AutoMemoryReclaim -ceq 'gradual') `
+            'Ensure-BoundedWslConfig did not rewrite an unbounded .wslconfig cleanly without sparseVhd=true under -ForceWslConfig.'
     } finally {
         $ForceWslConfig = $false
     }
@@ -1768,13 +1833,31 @@ SELECT 'single quote '' and $dollar';
     $preloginContent = Get-DockerPreloginScriptContent
     Assert-True ($preloginContent.Contains('desktop start --detach')) `
         'Pre-login Session-0 Docker script does not use docker desktop start --detach.'
+    Assert-True ((-not $preloginContent.Contains('fsutil')) -and (-not $preloginContent.Contains('Optimize-VHD')) -and (-not $preloginContent.Contains('diskpart'))) `
+        'Pre-login Session-0 Docker script must never run automatic sparse activation or boot-time VHDX compaction.'
     Set-ProtectedSystemAdminScript $preloginScriptPath $preloginContent
     Assert-ScriptParses $preloginScriptPath
     $wslMaintTestPath = Join-Path $preloginScriptDir 'wsl-maintenance.ps1'
-    Set-ProtectedSystemAdminScript $wslMaintTestPath (Get-WslMaintenanceScriptContent)
+    $wslMaintContent = Get-WslMaintenanceScriptContent
+    Assert-True ($wslMaintContent.Contains('SReclaimable') -and $wslMaintContent.Contains('/proc/buddyinfo') -and
+        $wslMaintContent.Contains('vm.min_free_kbytes=65536') -and
+        $wslMaintContent.Contains('vm.watermark_scale_factor=200') -and
+        $wslMaintContent.Contains('echo 2 >/proc/sys/vm/drop_caches') -and
+        $wslMaintContent.Contains('echo 1 >/proc/sys/vm/compact_memory') -and
+        (-not $wslMaintContent.Contains('echo 3 >/proc/sys/vm/drop_caches')) -and
+        (-not $wslMaintContent.Contains('sync;')) -and
+        (-not $wslMaintContent.Contains('fstrim'))) `
+        'WslMaintenance script must reclaim slab caches via echo 2 + compact_memory without sync or daily fstrim.'
+    Set-ProtectedSystemAdminScript $wslMaintTestPath $wslMaintContent
     Assert-ScriptParses $wslMaintTestPath
     $wslBootTestPath = Join-Path $preloginScriptDir 'start-oscar-wsl-boot.ps1'
-    Set-ProtectedSystemAdminScript $wslBootTestPath (Get-WslBootStartScriptContent 'OSCAR-Linux')
+    $wslBootContent = Get-WslBootStartScriptContent 'OSCAR-Linux'
+    Assert-True ($wslBootContent.Contains('exec sleep infinity # oscar-wsl-keepalive') -and
+        $wslBootContent.Contains('wsl-keepalive.paused') -and
+        $wslBootContent.Contains('runtime.json') -and
+        $wslBootContent.Contains('systemctl start docker')) `
+        'WSL boot script must hold a zero-CPU oscar-wsl-keepalive session while honoring wsl-keepalive.paused and runtime.json.'
+    Set-ProtectedSystemAdminScript $wslBootTestPath $wslBootContent
     Assert-ScriptParses $wslBootTestPath
     $preloginDirAcl = Test-ProtectedSystemAdminAcl $preloginScriptDir $true
     $preloginFileAcl = Test-ProtectedSystemAdminAcl $preloginScriptPath $false
@@ -3212,6 +3295,7 @@ exit 0
                 'inodeUsedPct', 'inodeUsedCount', 'inodeTotalCount', 'maxFlatDirEntries',
                 'backupLastVerifiedAt', 'backupVerifyPassed', 'backupVerifyMessage',
                 'containerRuntime', 'wslVhdxBytes', 'wslVhdxSparse',
+                'wslVhdxExt4UsedBytes', 'wslVhdxSlackBytes',
                 'dockerBackendRssBytes', 'vmmemWslBytes', 'hostWatchdogActive'
             )
             $actualHhKeys = @($parsedHh.PSObject.Properties | ForEach-Object { $_.Name })
@@ -3704,6 +3788,7 @@ Write-Output "UPS monitoring: ONLINE ($Sub)"
                 'ConvertTo-Win32ArgString did not encode Win32 argv edge cases cleanly.'
             Assert-True ((Get-ActionTimeoutSeconds 'archive-verify') -eq 1800) 'archive-verify timeout must default to 1800s.'
             Assert-True ((Get-ActionTimeoutSeconds 'archive-status') -eq 300) 'archive-status timeout must default to 300s.'
+            Assert-True ((Get-ActionTimeoutSeconds 'wsl-vhdx-compact' 600) -eq 2400) 'wsl-vhdx-compact timeout must include waitForIdleSeconds (1800 + 600 = 2400).'
 
             $noisyRes = Invoke-HostPowerShellScript -ScriptName 'stub-noisy.ps1' -Arguments @('space "arg" test') -TimeoutSeconds 30
             Assert-True ($noisyRes.ExitCode -eq 0 -and (-not $noisyRes.TimedOut) -and
@@ -4405,19 +4490,69 @@ public static class ZeroPollMockDocker {
             'Unattended-Upgrade::Automatic-Reboot "false";',
             'apt-mark hold docker-ce docker-ce-cli containerd.io',
             'function Invoke-PatchOscarLinux',
-            "ValidateSet('plan', 'provision', 'migrate', 'patch', 'reclaim-docker-desktop', 'rollback', 'status', 'help')"
+            'function Invoke-CompactWslVhdx',
+            "ValidateSet('plan', 'provision', 'migrate', 'compact', 'patch', 'reclaim-docker-desktop', 'rollback', 'status', 'help')"
         )) {
             Assert-True ($migrateWslTxt.Contains($secToken)) "oscar-migrate-wsl.ps1 missing security hardening token: $secToken"
         }
         Assert-True (-not ($migrateWslTxt -match '(?s)\[interop\]\s*\r?\n\s*enabled=true')) 'oscar-migrate-wsl.ps1 must disable Linux-to-Windows [interop] execution (enabled=false).'
         $daemonJsonMatch = [regex]::Match($migrateWslTxt, '(?s)/etc/docker/daemon\.json <<''EOF''(.*?)\r?\nEOF')
         Assert-True ($daemonJsonMatch.Success -and (-not ($daemonJsonMatch.Groups[1].Value -match '"hosts"\s*:'))) 'oscar-migrate-wsl.ps1 daemon.json must not configure TCP/explicit hosts (keep systemd Unix socket only).'
+        Assert-True ((-not $migrateWslTxt.Contains('sparse setflag $vhdxPath 1')) -and (-not ($migrateWslTxt -match '(?m)^[^#\r\n]*--allow-unsafe')) -and (-not $migrateWslTxt.Contains('systemctl enable fstrim.timer'))) `
+            'oscar-migrate-wsl.ps1 must never enable NTFS sparse flag, pass --allow-unsafe, or enable fstrim.timer.'
+        $managedTasks = @(Get-OscarManagedAgentTaskNames)
+        Assert-True (($managedTasks -ccontains 'OSCAR-Host-Health-Monitor') -and ($managedTasks -ccontains 'OSCAR-UpdateAgent')) `
+            'Get-OscarManagedAgentTaskNames must include live canonical tasks OSCAR-Host-Health-Monitor and OSCAR-UpdateAgent.'
+        $probeScriptTest = Get-VolumeEstimateProbeScript 5
+        Assert-True ($probeScriptTest.Contains('EXACT:%s') -and $probeScriptTest.Contains('DF_UPPER:%s')) `
+            'Get-VolumeEstimateProbeScript did not emit expected EXACT/DF_UPPER probe script.'
+        Assert-True ($migrateWslTxt.Contains("'-s'") -and (-not $migrateWslTxt.Contains("'-c', `$probeSh"))) `
+            'Get-DockerDesktopLiveVolumeEstimate must stream its probe over stdin sh -s rather than double-quoted -c argv.'
+        Assert-True ($migrateWslTxt.Contains('Reset-WslVmIfIdleAfterCutover') -and $migrateWslTxt.Contains('Wait-WslDockerEngineReady')) `
+            'oscar-migrate-wsl.ps1 must cleanly reset an idle WSL 2 VM after Docker Desktop quiescence and wait for dockerd readiness before compose up.'
+        Assert-True ($migrateWslTxt.Contains('systemctl mask --now wsl-pro.service') -and
+            $migrateWslTxt.Contains('Start-OscarWslKeepalive') -and
+            $migrateWslTxt.Contains('Stop-OscarWslKeepalive')) `
+            'oscar-migrate-wsl.ps1 must mask wsl-pro.service and coordinate Start/Stop-OscarWslKeepalive across cutover, compaction, and rollback.'
+        $runtimeHelperTxt = [IO.File]::ReadAllText($windowsRuntimeScript)
+        Assert-True ($runtimeHelperTxt.Contains('function Start-OscarWslKeepalive') -and
+            $runtimeHelperTxt.Contains('function Stop-OscarWslKeepalive') -and
+            $runtimeHelperTxt.Contains('oscar-wsl-keepalive')) `
+            'oscar-windows-runtime.ps1 must export Start/Stop-OscarWslKeepalive helpers scoped strictly to oscar-wsl-keepalive.'
+        $hostPrepTxtV442 = [IO.File]::ReadAllText($hostPrepScript)
+        Assert-True ($hostPrepTxtV442.Contains("vmIdleTimeout") -and
+            $hostPrepTxtV442.Contains('ExecutionTimeLimit ([TimeSpan]::Zero)') -and
+            $hostPrepTxtV442.Contains('Start-OscarWslKeepalive')) `
+            'configure-windows-host.ps1 must set vmIdleTimeout=-1, unlimited OSCAR-WSL-BootStart ExecutionTimeLimit, and start the keepalive task on apply.'
+        $setupTxtV442 = [IO.File]::ReadAllText($setupScript)
+        Assert-True ($setupTxtV442.Contains('Start-OscarWslKeepalive') -and $setupTxtV442.Contains('Stop-OscarWslKeepalive')) `
+            'oscar-setup.ps1 must wire Start-OscarWslKeepalive and Stop-OscarWslKeepalive into lifecycle commands.'
+        Assert-True ($setupTxtV442.Contains('prune-after-upgrade') -and $setupTxtV442.Contains('OSCAR_UPDATE_MANAGED')) `
+            'oscar-setup.ps1 upgrade must invoke oscar-update.ps1 prune-after-upgrade on direct CLI upgrades.'
+        $updTxtV442 = [IO.File]::ReadAllText($updateScript)
+        Assert-True ($updTxtV442.Contains("'prune-after-upgrade'") -and $updTxtV442.Contains('OSCAR_UPDATE_MANAGED')) `
+            'oscar-update.ps1 must expose prune-after-upgrade and set OSCAR_UPDATE_MANAGED around oscar-setup.ps1 upgrade.'
+        Assert-True ((ConvertTo-UnsignedDword ([int]-1)) -eq [uint32]::MaxValue) `
+            'ConvertTo-UnsignedDword must convert signed REG_DWORD -1 (0xFFFFFFFF) without throwing on Windows PowerShell 5.1.'
+        Assert-True ((ConvertTo-UnsignedDword ([int]3600)) -eq [uint32]3600) `
+            'ConvertTo-UnsignedDword must preserve positive DWORD values.'
 
-        # Behavioral test: Parse-UbuntuWslSha256Sums & Assert-FileSha256Match & Resolve-UbuntuRootfsTarball
+        # E3. Explicit operator-only -Mode compact safety gates (confirmation token, VHDX presence, fail-closed UPS/battery AC-power gate)
+        Assert-True (-not (Test-CompactVhdxGateSatisfied -ConfirmToken 'WRONG' -VhdxPath 'C:\ProgramData\OSCAR\wsl\OSCAR-Linux\ext4.vhdx' -OnBatteryOverride $false).Allowed) 'Compact gate accepted wrong confirmation token.'
+        Assert-True (-not (Test-CompactVhdxGateSatisfied -ConfirmToken 'COMPACT' -VhdxPath '' -OnBatteryOverride $false).Allowed) 'Compact gate allowed empty VHDX path.'
+        Assert-True (-not (Test-CompactVhdxGateSatisfied -ConfirmToken 'COMPACT' -VhdxPath 'C:\ProgramData\OSCAR\wsl\OSCAR-Linux\ext4.vhdx' -OnBatteryOverride $true).Allowed) 'Compact gate allowed compaction while on battery.'
+        Assert-True (-not (Test-CompactVhdxGateSatisfied -ConfirmToken 'COMPACT' -VhdxPath 'C:\ProgramData\OSCAR\wsl\OSCAR-Linux\ext4.vhdx' -UpsStatusObject ([pscustomobject]@{ configured = $true; available = $true; onBattery = $true; status = 'ON_BATTERY' })).Allowed) 'Compact gate allowed compaction when UPS reports ON_BATTERY.'
+        Assert-True (-not (Test-CompactVhdxGateSatisfied -ConfirmToken 'COMPACT' -VhdxPath 'C:\ProgramData\OSCAR\wsl\OSCAR-Linux\ext4.vhdx' -UpsStatusObject ([pscustomobject]@{ configured = $true; available = $false; onBattery = $false; status = 'UNKNOWN' })).Allowed) 'Compact gate did not fail closed when configured UPS telemetry is unavailable.'
+        Assert-True ((Test-CompactVhdxGateSatisfied -ConfirmToken 'COMPACT' -VhdxPath 'C:\ProgramData\OSCAR\wsl\OSCAR-Linux\ext4.vhdx' -UpsStatusObject ([pscustomobject]@{ configured = $true; available = $true; onBattery = $false; lowBattery = $false; shutdownInProgress = $false; status = 'ONLINE' })).Allowed) 'Compact gate rejected valid AC-powered confirmation.'
+
+        # Behavioral test: PS 5.1 byte[] SHA256SUMS decoding + Parse-UbuntuWslSha256Sums & Assert-FileSha256Match
         $sampleSums = @"
 1111111111111111111111111111111111111111111111111111111111111111 *ubuntu-noble-wsl-arm64-24.04lts.rootfs.tar.gz
 aAbBcCdDeEfF00112233445566778899aAbBcCdDeEfF00112233445566778899 *ubuntu-noble-wsl-amd64-24.04lts.rootfs.tar.gz
 "@
+        $sampleSumsBytes = $utf8NoBomV440.GetBytes($sampleSums)
+        $decodedSumsFromBytes = Convert-WebResponseContentToUtf8Text $sampleSumsBytes
+        Assert-True ((Parse-UbuntuWslSha256Sums -SumsContent $decodedSumsFromBytes) -ceq 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899') 'Convert-WebResponseContentToUtf8Text failed decoding PS 5.1 byte[] SHA256SUMS payload.'
         $parsedSum = Parse-UbuntuWslSha256Sums -SumsContent $sampleSums
         Assert-True ($parsedSum -ceq 'aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899') "Parse-UbuntuWslSha256Sums returned unexpected hash: $parsedSum"
         $missingSumThrew = $false
@@ -4484,6 +4619,48 @@ aAbBcCdDeEfF00112233445566778899aAbBcCdDeEfF00112233445566778899 *ubuntu-noble-w
         foreach ($tok in @('Invoke-PostRestorePostgresAnalyze', 'vacuumdb --username=oscar_bootstrap --dbname=gis --analyze-in-stages --jobs=2', 'Invoke-ShardLegacyBuckets', 'shard-legacy-buckets')) {
             Assert-True ($storageTxtV440.Contains($tok)) "oscar-storage.ps1 missing v4.4.0 feature token: $tok"
         }
+
+        # H. v4.4.3 guards (ORNL/oscar#271 VHDX storage reality, wait-for-idle queue, indefinite triggers, no -cnewer)
+        $runtimeTxt443 = [IO.File]::ReadAllText($windowsRuntimeScript)
+        foreach ($tok in @('Ext4UsedBytes', 'Ext4TotalBytes', 'Remove-StaleVhdxPendingMarker', 'df -P -k')) {
+            Assert-True ($runtimeTxt443.Contains($tok)) "oscar-windows-runtime.ps1 missing v4.4.3 token: $tok"
+        }
+        $healthTxt443 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-host-health.ps1'))
+        foreach ($tok in @('wslVhdxExt4UsedBytes', 'wslVhdxSlackBytes')) {
+            Assert-True ($healthTxt443.Contains($tok)) "oscar-host-health.ps1 missing v4.4.3 token: $tok"
+        }
+        $migrateTxt443 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-migrate-wsl.ps1'))
+        foreach ($tok in @('$WaitForIdleSeconds', '$CancelFile', '$ProgressFile', 'Test-CompactCancelRequested', 'Write-CompactProgressState', 'WAITING_FOR_IDLE', 'Get-OscarWslOwnerAccountSummary', 'Write-OscarWslOwnerAccountSecurityNotice')) {
+            Assert-True ($migrateTxt443.Contains($tok)) "oscar-migrate-wsl.ps1 missing v4.4.3 token: $tok"
+        }
+        $localOwner = Get-OscarWslOwnerAccountSummary -AccountName 'WINHOST\oscar-svc' -SidValue 'S-1-5-21-1-2-3-1001'
+        Assert-True (-not $localOwner.IsCloudInteractive -and $localOwner.AccountName -ceq 'WINHOST\oscar-svc') 'Local admin service account must not trigger cloud-interactive warning.'
+        $cloudOwner = Get-OscarWslOwnerAccountSummary -AccountName 'MicrosoftAccount\user@example.com' -SidValue 'S-1-5-21-1-2-3-1002'
+        Assert-True ($cloudOwner.IsCloudInteractive) 'MicrosoftAccount login must trigger cloud-interactive account warning.'
+        $aadOwner = Get-OscarWslOwnerAccountSummary -AccountName 'AzureAD\Operator' -SidValue 'S-1-5-21-1-2-3-1003'
+        Assert-True ($aadOwner.IsCloudInteractive) 'AzureAD login must trigger cloud-interactive account warning.'
+        $cfgWinTxt443 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\configure-windows-host.ps1'))
+        foreach ($tok in @('Test-WslNativeOwnerAccount', 'Test-WslNativeGuestPatchPosture', 'wsl-native-owner-account', 'wsl-native-guest-patching')) {
+            Assert-True ($cfgWinTxt443.Contains($tok)) "configure-windows-host.ps1 missing v4.4.3 token: $tok"
+        }
+        $hostAdminTxt443 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-host-admin.ps1'))
+        foreach ($tok in @("'wsl-vhdx-compact'", 'waitForIdleSeconds', 'cancel-', 'CANCELLED', 'WAITING_FOR_IDLE')) {
+            Assert-True ($hostAdminTxt443.Contains($tok)) "oscar-host-admin.ps1 missing v4.4.3 token: $tok"
+        }
+        # Ban hardcoded 10-year scheduled task repetition caps across all release PowerShell scripts
+        foreach ($psFile in @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'dist\release') -Filter '*.ps1' -File)) {
+            $txt = [IO.File]::ReadAllText($psFile.FullName)
+            Assert-True (-not $txt.Contains('New-TimeSpan -Days 3650')) "$($psFile.Name) must omit -RepetitionDuration instead of hardcoding a 3650-day cap."
+        }
+        $usbPs1Txt443 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-usb-backup.ps1'))
+        Assert-True (-not $usbPs1Txt443.Contains('-cnewer')) 'oscar-usb-backup.ps1 must use -newer (not -cnewer) for immutable roots to prevent 5M-file rescans after WSL migration/restore.'
+
+        # I. v4.4.4 guards (ORNL/oscar#277 single-pass streaming backup/verify, tar-validate.c, allowlisted journal confirm)
+        foreach ($tok in @('Write-DailyJournalExtractAllowlist', 'Complete-NewBackupAcceptance', '-AcceptPreverified', '--expected-sha256', '--extract-allowlist', '--extract-dir', 'docker/oscar/tar-validate.c')) {
+            Assert-True ($storageTxtV440.Contains($tok)) "oscar-storage.ps1 missing v4.4.4 streaming token: $tok"
+        }
+        $tarValidateSource = Join-Path $repoRoot 'dist\release\docker\oscar\tar-validate.c'
+        Assert-True (Test-Path -LiteralPath $tarValidateSource) 'dist\release\docker\oscar\tar-validate.c is missing.'
     }
 
     Write-Host 'OSCAR Windows PowerShell 5.1 storage safety tests passed.' -ForegroundColor Green

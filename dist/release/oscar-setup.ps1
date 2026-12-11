@@ -375,6 +375,21 @@ function Assert-Docker {
     $cmdInfo = Resolve-SetupDockerCommand @('info')
     if ($cmdInfo.IsWslNative) {
         $distroName = if ($null -ne $cmdInfo.Runtime) { $cmdInfo.Runtime.WslDistro } else { 'OSCAR-Linux' }
+        $wslExe = Join-Path $env:SystemRoot 'System32\wsl.exe'
+        if (Test-Path -LiteralPath $wslExe -PathType Leaf) {
+            $prevPref = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & $wslExe -d $distroName -u root -- systemctl start docker *> $null
+            } catch {} finally {
+                $ErrorActionPreference = $prevPref
+            }
+            $deadline = [DateTime]::UtcNow.AddSeconds(45)
+            while ([DateTime]::UtcNow -lt $deadline) {
+                if (Test-DockerReady) { return }
+                Start-Sleep -Seconds 2
+            }
+        }
         throw "Headless WSL 2 Docker Engine inside '$distroName' is unavailable. Start it with 'wsl.exe -d $distroName -u root -- systemctl start docker' or check '.\oscar-migrate-wsl.ps1 -Mode status'."
     }
     if ($Prerequisites -eq 'existing') {
@@ -1757,7 +1772,7 @@ function Complete-PendingFreshInit {
     if ((Get-InitReceiptValue 'state') -cne 'INITIALIZING') { return }
 
     foreach ($volume in @('oscar_oscar_state', 'oscar_postgres_data')) {
-        if (-not (Invoke-ExternalProbe { docker volume inspect $volume })) { throw "Fresh initialization did not create required Docker volume: $volume" }
+        if (-not (Test-DockerProbe @('volume', 'inspect', $volume))) { throw "Fresh initialization did not create required Docker volume: $volume" }
         $label = Get-VolumeDeploymentLabel $volume
         if ($label -cne $deploymentId) { throw "Docker volume $volume does not belong to this OSCAR initialization." }
     }
@@ -2132,13 +2147,19 @@ function Export-HostSupportBundle([int]$EffectiveTail, [bool]$ExplicitDestinatio
         $sysLines.Add('')
         $sysLines.Add('WSL CLI: not installed')
     }
-    if (Get-Command docker -ErrorAction SilentlyContinue) {
+    $runDockerCapture = {
+        param([string[]]$DockerArgs)
+        $resolved = Resolve-SetupDockerCommand $DockerArgs
+        return (& $runCapture { $a = @($resolved.Arguments); & $resolved.FilePath @a })
+    }
+    $dockerProbeInfo = Resolve-SetupDockerCommand @('version')
+    if ($dockerProbeInfo.IsWslNative -or (Get-Command docker -ErrorAction SilentlyContinue)) {
         $sysLines.Add('')
         $sysLines.Add('--- docker version ---')
-        $sysLines.Add((& $runCapture { docker version }))
+        $sysLines.Add((& $runDockerCapture @('version')))
         $sysLines.Add('')
         $sysLines.Add('--- docker compose version ---')
-        $sysLines.Add((& $runCapture { docker compose version }))
+        $sysLines.Add((& $runDockerCapture @('compose', 'version')))
     } else {
         $sysLines.Add('')
         $sysLines.Add('Docker CLI: not installed')
@@ -2232,14 +2253,14 @@ function Export-HostSupportBundle([int]$EffectiveTail, [bool]$ExplicitDestinatio
 
     $containerSummaries = New-Object System.Collections.Generic.List[object]
     if (Test-DockerReady) {
-        & $addTextEntry 'docker/compose-ps.txt' (& $runCapture { docker ps -a --no-trunc --filter label=com.docker.compose.project=oscar }) $false
-        & $addTextEntry 'docker/volumes.txt' (& $runCapture { docker volume ls --filter name=oscar }) $false
+        & $addTextEntry 'docker/compose-ps.txt' (& $runDockerCapture @('ps', '-a', '--no-trunc', '--filter', 'label=com.docker.compose.project=oscar')) $false
+        & $addTextEntry 'docker/volumes.txt' (& $runDockerCapture @('volume', 'ls', '--filter', 'name=oscar')) $false
 
-        $containerIdsRaw = & $runCapture { docker ps -aq --filter label=com.docker.compose.project=oscar }
+        $containerIdsRaw = & $runDockerCapture @('ps', '-aq', '--filter', 'label=com.docker.compose.project=oscar')
         $containerIds = @($containerIdsRaw -split '\s+' | Where-Object { $_ -match '^[0-9a-fA-F]{12,64}$' })
         if ($containerIds.Count -gt 0) {
             try {
-                $inspectJsonText = & $runCapture { docker inspect @containerIds }
+                $inspectJsonText = & $runDockerCapture (@('inspect') + @($containerIds))
                 $parsedRaw = $inspectJsonText | ConvertFrom-Json
                 $parsedInspect = if ($null -ne $parsedRaw) { @($parsedRaw) } else { @() }
                 foreach ($item in $parsedInspect) {
@@ -2290,17 +2311,17 @@ function Export-HostSupportBundle([int]$EffectiveTail, [bool]$ExplicitDestinatio
             }
 
             foreach ($cid in $containerIds) {
-                $cnameRaw = (& $runCapture { docker inspect --format '{{.Name}}' $cid }).TrimStart('/')
+                $cnameRaw = (& $runDockerCapture @('inspect', '--format', '{{.Name}}', $cid)).TrimStart('/')
                 $cname = if ($cnameRaw) { ($cnameRaw -replace '[^A-Za-z0-9._-]', '_') } else { $cid }
-                $logOut = & $runCapture { docker logs --timestamps --tail "$EffectiveTail" $cid }
+                $logOut = & $runDockerCapture @('logs', '--timestamps', '--tail', "$EffectiveTail", $cid)
                 & $addTextEntry "logs/$cname.log" $logOut $true
             }
         }
 
-        if (Invoke-ExternalProbe { docker volume inspect oscar_oscar_state }) {
+        if (Test-DockerProbe @('volume', 'inspect', 'oscar_oscar_state')) {
             $helperImage = Get-OscarImage
             if (-not (Test-ContainerImage $helperImage)) {
-                $fallbackLines = (& $runCapture { docker images --format '{{.Repository}}:{{.Tag}}' }) -split "`n"
+                $fallbackLines = (& $runDockerCapture @('images', '--format', '{{.Repository}}:{{.Tag}}')) -split "`n"
                 $firstOscar = @($fallbackLines | Where-Object { $_ -match '^oscar:' } | Select-Object -First 1)
                 if ($firstOscar.Count -eq 1) { $helperImage = $firstOscar[0].Trim() }
             }
@@ -2815,7 +2836,9 @@ try {
                 $hostAdminScript = Join-Path $ScriptRoot 'oscar-host-admin.ps1'
                 if (Test-Path -LiteralPath $hostAdminScript) { try { & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $hostAdminScript install-agent | Out-Null } catch {} }
                 Invoke-UpsSubcommand @('install-agent') $true
-            Invoke-HostHealthSubcommand @('install', '-Quiet') $true
+                Invoke-HostHealthSubcommand @('install', '-Quiet') $true
+                if (Get-Command Start-OscarWslKeepalive -ErrorAction SilentlyContinue) { [void](Start-OscarWslKeepalive -ClearPause $true) }
+            if (Get-Command Remove-StaleVhdxPendingMarker -ErrorAction SilentlyContinue) { [void](Remove-StaleVhdxPendingMarker) }
             }
             Write-Host "`nOSCAR setup complete: https://${Hostname}:$Port/sensorhub/admin" -ForegroundColor Green
             Write-ClientAccessInstructions $resolvedTlsSans
@@ -2842,10 +2865,13 @@ try {
             Invoke-UpsSubcommand @('install-agent') $true
             Invoke-HostHealthSubcommand @('install', '-Quiet') $true
             Invoke-RemoteAccessSubcommand @('sync')
+            if (Get-Command Start-OscarWslKeepalive -ErrorAction SilentlyContinue) { [void](Start-OscarWslKeepalive -ClearPause $true) }
+            if (Get-Command Remove-StaleVhdxPendingMarker -ErrorAction SilentlyContinue) { [void](Remove-StaleVhdxPendingMarker) }
         }
         'stop' {
             Assert-Administrator; Assert-Docker; Assert-Configured
             Stop-DeploymentOrdered
+            if (Get-Command Stop-OscarWslKeepalive -ErrorAction SilentlyContinue) { [void](Stop-OscarWslKeepalive -SetPause $true) }
             Write-Host 'OSCAR stopped. Persistent application and database data were retained.' -ForegroundColor Green
         }
         'restart' {
@@ -2870,6 +2896,8 @@ try {
             Invoke-UpsSubcommand @('install-agent') $true
             Invoke-HostHealthSubcommand @('install', '-Quiet') $true
             Invoke-RemoteAccessSubcommand @('sync')
+            if (Get-Command Start-OscarWslKeepalive -ErrorAction SilentlyContinue) { [void](Start-OscarWslKeepalive -ClearPause $true) }
+            if (Get-Command Remove-StaleVhdxPendingMarker -ErrorAction SilentlyContinue) { [void](Remove-StaleVhdxPendingMarker) }
         }
         'status' {
             Assert-Docker
@@ -3067,6 +3095,11 @@ try {
                 Invoke-RemoteAccessSubcommand @('sync', '-Rebuild')
             }
             Invoke-RpmProxySubcommand @('build-image-only') $true
+            if (Get-Command Start-OscarWslKeepalive -ErrorAction SilentlyContinue) { [void](Start-OscarWslKeepalive -ClearPause $true) }
+            if (Get-Command Remove-StaleVhdxPendingMarker -ErrorAction SilentlyContinue) { [void](Remove-StaleVhdxPendingMarker) }
+            if ($env:OSCAR_UPDATE_MANAGED -ne '1' -and $env:OSCAR_UPDATE_SKIP_PRUNE -ne '1' -and $env:OSCAR_STORAGE_TEST_MODE -ne '1' -and (Test-Path -LiteralPath $updateScript)) {
+                try { & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $updateScript prune-after-upgrade | Out-Null } catch {}
+            }
             Write-Host 'Upgrade deployment completed. Persistent OSCAR and PostgreSQL volumes were retained.' -ForegroundColor Green
         }
         'backup' { Invoke-StorageCommand 'backup' $null }
