@@ -23,14 +23,17 @@ $hostPrepScript = Join-Path $repoRoot 'dist\release\configure-windows-host.ps1'
 $verifyScript = Join-Path $repoRoot 'dist\release\verify-bundle.ps1'
 $windowsRuntimeScript = Join-Path $repoRoot 'dist\release\oscar-windows-runtime.ps1'
 $migrateWslScript = Join-Path $repoRoot 'dist\release\oscar-migrate-wsl.ps1'
+$maintenanceGuiScript = Join-Path $repoRoot 'dist\release\oscar-maintenance-gui.ps1'
 $autoinstallUsbScript = Join-Path $repoRoot 'dist\release\ubuntu\create-autoinstall-usb.ps1'
 $offlineBuilderScript = Join-Path $repoRoot 'tools\offline\build-offline-bundle.ps1'
 $composeFile = Join-Path $repoRoot 'dist\release\compose.yaml'
 $oscarDockerfile = Join-Path $repoRoot 'dist\release\docker\oscar\Dockerfile'
 $oscarEntrypoint = Join-Path $repoRoot 'dist\release\docker\oscar\entrypoint.sh'
-$releasePowerShellScripts = @($storageScript, $usbBackupScript, $sandboxScript, $updateScript, $remoteAccessScript, $rpmProxyScript, $upsScript, $hostHealthScript, $hostAdminScript, $setupScript, $hostPrepScript, $verifyScript, $windowsRuntimeScript, $migrateWslScript, $autoinstallUsbScript, $offlineBuilderScript)
+$releasePowerShellScripts = @($storageScript, $usbBackupScript, $sandboxScript, $updateScript, $remoteAccessScript, $rpmProxyScript, $upsScript, $hostHealthScript, $hostAdminScript, $setupScript, $hostPrepScript, $verifyScript, $windowsRuntimeScript, $migrateWslScript, $maintenanceGuiScript, $autoinstallUsbScript, $offlineBuilderScript)
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('oscar-storage-ps5-' + [Guid]::NewGuid().ToString('N'))
 $createdDockerGroup = $false
+$savedRuntimeManifestEnv = $env:OSCAR_RUNTIME_MANIFEST_PATH
+$env:OSCAR_RUNTIME_MANIFEST_PATH = Join-Path $temporaryRoot 'isolated-runtime.json'
 
 $expectedDisabledBackupGuidance = 'OSCAR backups are disabled. Re-run upgrade with -BackupMode single -BackupDir <safe-absolute-backup-path> before using backup, verification, pruning, or restore.'
 if (-not [IO.File]::ReadAllText($storageScript).Contains($expectedDisabledBackupGuidance)) {
@@ -2176,7 +2179,8 @@ public static class OscarLongPathTestHelper {
     $postgisDockerfileText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\postgis\Dockerfile'))
     $initExtText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\postgis\init-extensions.sql'))
     $gatewayConfText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\docker\gateway\default.conf'))
-    Assert-True ($postgisDockerfileText.Contains('FROM postgis/postgis:19-3.7@sha256:')) 'postgis/Dockerfile must pin postgis/postgis:19-3.7 by digest.'
+    Assert-True ($postgisDockerfileText.Contains('FROM postgres:19-trixie@sha256:')) 'postgis/Dockerfile must pin multi-arch postgres:19-trixie by digest.'
+    Assert-True ($postgisDockerfileText.Contains('POSTGIS_MAJOR=3') -and $postgisDockerfileText.Contains('postgresql-${PG_MAJOR}-postgis-${POSTGIS_MAJOR}')) 'postgis/Dockerfile must set POSTGIS_MAJOR=3 and install PGDG PostGIS 3.7.'
     Assert-True ($postgisDockerfileText.Contains('ENV PGDATA=/var/lib/postgresql/19/docker')) 'postgis/Dockerfile must use native versioned PGDATA=/var/lib/postgresql/19/docker.'
     Assert-True ($postgisDockerfileText.Contains('/usr/local/bin/oscar-upgrade-pg-cluster')) 'postgis/Dockerfile must install /usr/local/bin/oscar-upgrade-pg-cluster.'
     Assert-True (-not $initExtText.Contains('postgis_tiger_geocoder')) 'postgis/init-extensions.sql must not install retired postgis_tiger_geocoder.'
@@ -3296,6 +3300,7 @@ exit 0
                 'backupLastVerifiedAt', 'backupVerifyPassed', 'backupVerifyMessage',
                 'containerRuntime', 'wslVhdxBytes', 'wslVhdxSparse',
                 'wslVhdxExt4UsedBytes', 'wslVhdxSlackBytes',
+                'wslGuestRebootRequired', 'wslGuestPendingSecurityUpdates', 'wslGuestLastPatchedAt',
                 'dockerBackendRssBytes', 'vmmemWslBytes', 'hostWatchdogActive'
             )
             $actualHhKeys = @($parsedHh.PSObject.Properties | ForEach-Object { $_.Name })
@@ -3551,6 +3556,72 @@ exit 0
             'Windows post-commit cleanup failed to preserve prior-release snapshot while deleting stale same-release snapshot.'
         Assert-True ((($postCommitWarnings -join "`n").Contains("Preserving authenticated prior-release ($priorVer) schema-version-2 recovery point for operator review/archival:"))) `
             "Windows post-commit cleanup did not emit expected prior-release preservation warning: $($postCommitWarnings -join ' | ')"
+
+        # Verify CleanupMetadataOnly fast-path: established CURRENT + superseded snapshot cleanup
+        # must NOT invoke Confirm-BackupArchiveMembers, Confirm-ReleaseConfigArchive, or Confirm-PostgresBaseBackup,
+        # while still rejecting tampered small payloads, empty state archives, or invalid mode combinations.
+        & {
+            $fastRoot = Join-Path $crossRoot 'cleanup-fast-path'
+            $fastBackups = Join-Path $fastRoot 'backups'
+            New-Item -ItemType Directory -Path $fastBackups -Force | Out-Null
+            $fastCurId = '20261211T050000Z-aaaa1111'
+            $fastOldId = '20261211T040000Z-bbbb2222'
+            $fastOrphanId = '20261211T030000Z-cccc3333'
+            New-SignedV2Snapshot $fastBackups $fastCurId $curVer
+            New-SignedV2Snapshot $fastBackups $fastOldId $curVer
+            Write-SignedCurrentPointer $fastBackups $fastCurId
+
+            $script:FastDeepCalls = 0
+            function Confirm-PostgresBaseBackup([string]$Root, [string]$PostgresImage) { $script:FastDeepCalls++ }
+            function Confirm-ReleaseConfigArchive([string]$Root, [string]$Image) { $script:FastDeepCalls++ }
+            function Confirm-BackupArchiveMembers([string]$Root, [string]$Image, [int]$SchemaVersion) { $script:FastDeepCalls++ }
+
+            $BackupDirectory = $fastBackups
+            Invoke-SingleBackupRecoveryCleanup 3>$null
+            Assert-True ($script:FastDeepCalls -eq 0) "Windows cleanup fast-path unexpectedly invoked deep verification ($($script:FastDeepCalls) calls)."
+            Assert-True ((Test-Path -LiteralPath (Join-Path $fastBackups $fastCurId) -PathType Container) -and
+                (-not (Test-Path -LiteralPath (Join-Path $fastBackups $fastOldId)))) `
+                'Windows cleanup fast-path did not preserve CURRENT and delete superseded same-release snapshot.'
+
+            # Missing CURRENT (orphan adoption) MUST still run full deep verification
+            $orphanBackups = Join-Path $fastRoot 'orphan'
+            New-Item -ItemType Directory -Path $orphanBackups -Force | Out-Null
+            New-SignedV2Snapshot $orphanBackups $fastOrphanId $curVer
+            $BackupDirectory = $orphanBackups
+            $script:FastDeepCalls = 0
+            Invoke-SingleBackupRecoveryCleanup 3>$null
+            Assert-True ($script:FastDeepCalls -ge 2) "Windows orphan adoption without CURRENT did not invoke full deep verification (calls=$($script:FastDeepCalls))."
+
+            # Guard rejections: -CleanupMetadataOnly without -ReadOnly or on .partial must fail closed
+            $BackupDirectory = $fastBackups
+            $nonRoRejected = $false
+            try { Confirm-Backup $fastCurId -CleanupMetadataOnly } catch { $nonRoRejected = $true }
+            Assert-True $nonRoRejected 'Confirm-Backup allowed -CleanupMetadataOnly without -ReadOnly.'
+            $partialPath = Join-Path $fastBackups "$fastCurId.partial"
+            New-Item -ItemType Directory -Path $partialPath -Force | Out-Null
+            $partialRejected = $false
+            try { Confirm-Backup $fastCurId -ReadOnly -RootOverride $partialPath -CleanupMetadataOnly } catch { $partialRejected = $true }
+            Assert-True $partialRejected 'Confirm-Backup allowed -CleanupMetadataOnly on a .partial directory.'
+            Remove-Item -LiteralPath $partialPath -Recurse -Force
+
+            # Tampered small payload & empty oscar-state.tar.gz must fail closed under -CleanupMetadataOnly
+            foreach ($sameTamper in @('tampered_secrets', 'empty_state_tar')) {
+                $stDir = Join-Path $fastRoot $sameTamper
+                New-Item -ItemType Directory -Path $stDir -Force | Out-Null
+                $stId = '20261211T020000Z-dddd4444'
+                New-SignedV2Snapshot $stDir $stId $curVer
+                $stSnap = Join-Path $stDir $stId
+                if ($sameTamper -ceq 'tampered_secrets') {
+                    [IO.File]::WriteAllText((Join-Path $stSnap 'deployment-secrets.tar.gz.enc'), "tampered`n", $utf8NoBomCross)
+                } else {
+                    [IO.File]::WriteAllBytes((Join-Path $stSnap 'oscar-state.tar.gz'), [byte[]]@())
+                }
+                $BackupDirectory = $stDir
+                $disp = Get-BackupCleanupDisposition $stId $stSnap -CleanupMetadataOnly
+                Assert-True ($disp.State -ceq 'Preserve') "Windows -CleanupMetadataOnly failed to reject $sameTamper (got $($disp.State))."
+            }
+            $BackupDirectory = $crossBackups
+        }
 
         foreach ($tamperCase in @('tampered_epoch', 'tampered_img_inv', 'mismatched_img_labels', 'missing_verified', 'missing_journal', 'forged_journal', 'forged_hmac', 'schema_v1', 'extra_file')) {
             $tdir = Join-Path $crossRoot "tamper-$tamperCase"
@@ -4491,7 +4562,7 @@ public static class ZeroPollMockDocker {
             'apt-mark hold docker-ce docker-ce-cli containerd.io',
             'function Invoke-PatchOscarLinux',
             'function Invoke-CompactWslVhdx',
-            "ValidateSet('plan', 'provision', 'migrate', 'compact', 'patch', 'reclaim-docker-desktop', 'rollback', 'status', 'help')"
+            "ValidateSet('plan', 'provision', 'migrate', 'compact', 'patch', 'restart-guest', 'reclaim-docker-desktop', 'rollback', 'status', 'help')"
         )) {
             Assert-True ($migrateWslTxt.Contains($secToken)) "oscar-migrate-wsl.ps1 missing security hardening token: $secToken"
         }
@@ -4661,10 +4732,155 @@ aAbBcCdDeEfF00112233445566778899aAbBcCdDeEfF00112233445566778899 *ubuntu-noble-w
         }
         $tarValidateSource = Join-Path $repoRoot 'dist\release\docker\oscar\tar-validate.c'
         Assert-True (Test-Path -LiteralPath $tarValidateSource) 'dist\release\docker\oscar\tar-validate.c is missing.'
+
+        # J. v4.4.5 guards (ORNL/oscar#274 Windows GUI Maintenance Utility, S4U Broker, SLDF_RUNAS_USER shortcut,
+        # additive WSL guest maintenance telemetry, restart-guest mode, and queued WAITING_FOR_BACKUP / Cancel Wait UX)
+        $maintGuiScript = Join-Path $repoRoot 'dist\release\oscar-maintenance-gui.ps1'
+        Assert-True (Test-Path -LiteralPath $maintGuiScript -PathType Leaf) 'dist\release\oscar-maintenance-gui.ps1 is missing.'
+        foreach ($psFile in @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'dist\release') -Filter '*.ps1' -File)) {
+            $rawBytes = [IO.File]::ReadAllBytes($psFile.FullName)
+            $nonAscii = @($rawBytes | Where-Object { $_ -gt 127 })
+            Assert-True ($nonAscii.Count -eq 0) "$($psFile.Name) must be pure 7-bit ASCII for Windows PowerShell 5.1 (found $($nonAscii.Count) non-ASCII byte(s))."
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($psFile.FullName, [ref]$null, [ref]$parseErrors)
+            Assert-True ($null -eq $parseErrors -or $parseErrors.Count -eq 0) "$($psFile.Name) has PowerShell syntax error(s): $($parseErrors | Out-String)"
+        }
+
+        $hostHealthTxt445 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-host-health.ps1'))
+        foreach ($tok in @('wslGuestRebootRequired', 'wslGuestPendingSecurityUpdates', 'wslGuestLastPatchedAt')) {
+            Assert-True ($hostHealthTxt445.Contains($tok)) "oscar-host-health.ps1 missing v4.4.5 guest maintenance field: $tok"
+        }
+        $migrateTxt445 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-migrate-wsl.ps1'))
+        foreach ($tok in @("'restart-guest'", 'OSCAR-Maintenance-Worker', 'Install-OscarMaintenanceWorkerTask', 'Install-OscarMaintenanceShortcut', 'last-patched-at', 'pending-security-updates')) {
+            Assert-True ($migrateTxt445.Contains($tok)) "oscar-migrate-wsl.ps1 missing v4.4.5 token: $tok"
+        }
+        $updateTxt445 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-update.ps1'))
+        foreach ($tok in @('WAITING_FOR_BACKUP', 'CANCELLED', 'cancel-wait.json', 'WaitForBackupSeconds', 'OSCAR_UPDATE_SIMULATE_BUSY_FILE')) {
+            Assert-True ($updateTxt445.Contains($tok)) "oscar-update.ps1 missing v4.4.5 wait-for-backup token: $tok"
+        }
+        $setupTxt445 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-setup.ps1'))
+        foreach ($tok in @('WaitForBackupSeconds', 'Wait-OscarActiveBackupsBeforeUpgrade', 'Install-OscarMaintenanceShortcut')) {
+            Assert-True ($setupTxt445.Contains($tok)) "oscar-setup.ps1 missing v4.4.5 token: $tok"
+        }
+
+        # Functional test: oscar-maintenance-gui.ps1 -StatusJson, Start Menu SLDF_RUNAS_USER shortcut bit (0x20 at 0x15),
+        # S4U Broker queue/worker dry-run + offline .deb/.zip staging + audit.jsonl + non-allowlisted action rejection.
+        $maintTestRoot = Join-Path $temporaryRoot 'v445-maint-gui'
+        $maintRelDir = Join-Path $maintTestRoot 'release'
+        $maintQueueDir = Join-Path $maintTestRoot 'queue'
+        $maintLnkPath = Join-Path $maintTestRoot 'StartMenu\OSCAR Maintenance Utility.lnk'
+        $maintDebSrc = Join-Path $maintTestRoot 'offline-debs'
+        $maintZipSrc = Join-Path $maintTestRoot 'offline-zip\oscar-4.4.5.zip'
+        New-Item -ItemType Directory -Path $maintRelDir, $maintDebSrc, (Split-Path -Parent $maintZipSrc) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'dist\release\oscar-windows-runtime.ps1') -Destination $maintRelDir -Force
+        Copy-Item -LiteralPath $maintGuiScript -Destination $maintRelDir -Force
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'dist\release\oscar-update.ps1') -Destination $maintRelDir -Force
+        [IO.File]::WriteAllText((Join-Path $maintRelDir '.env'), "OSCAR_VERSION=4.4.5`nOSCAR_DEPLOYMENT_ID=test-win-wait-01`nOSCAR_BACKUP_MODE=disabled`n", (New-Object System.Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $maintDebSrc 'docker-ce_test.deb'), 'dummy-deb', (New-Object System.Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText($maintZipSrc, 'dummy-zip', (New-Object System.Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText("$maintZipSrc.sig", 'dummy-sig', (New-Object System.Text.UTF8Encoding($false)))
+
+        $prevMaintQueue = $env:OSCAR_MAINTENANCE_QUEUE_DIR
+        $prevMaintLnk = $env:OSCAR_MAINTENANCE_SHORTCUT_PATH
+        $prevMaintSkipTask = $env:OSCAR_MAINTENANCE_SKIP_TASK
+        try {
+            $env:OSCAR_MAINTENANCE_QUEUE_DIR = $maintQueueDir
+            $env:OSCAR_MAINTENANCE_SHORTCUT_PATH = $maintLnkPath
+            $env:OSCAR_MAINTENANCE_SKIP_TASK = '1'
+
+            $statusRaw = & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $maintRelDir 'oscar-maintenance-gui.ps1') -StatusJson -NoElevate
+            Assert-True ($LASTEXITCODE -eq 0) "oscar-maintenance-gui.ps1 -StatusJson failed (exit $LASTEXITCODE)."
+            $statusObj = ($statusRaw -join "`n") | ConvertFrom-Json
+            Assert-True ($statusObj.version -eq '4.4.5') "Expected maintenance status version 4.4.5, got $($statusObj.version)."
+            Assert-True ($statusObj.PSObject.Properties.Name -contains 'wslGuestRebootRequired') 'StatusJson missing wslGuestRebootRequired.'
+            Assert-True ($statusObj.PSObject.Properties.Name -contains 'executionMode') 'StatusJson missing executionMode.'
+
+            # Verify Start Menu shortcut sets SLDF_RUNAS_USER bit 0x20 at offset 0x15
+            & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $maintRelDir 'oscar-maintenance-gui.ps1') -InstallShortcut -NoElevate | Out-Null
+            Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $maintLnkPath -PathType Leaf)) 'InstallShortcut did not create .lnk file.'
+            $lnkBytes = [IO.File]::ReadAllBytes($maintLnkPath)
+            Assert-True ($lnkBytes.Length -gt 0x15 -and (($lnkBytes[0x15] -band 0x20) -eq 0x20)) 'Maintenance .lnk is missing SLDF_RUNAS_USER (0x20 at offset 0x15).'
+
+            # Verify S4U Broker dry-run submission + offline .deb & .zip staging + worker execution + audit.jsonl
+            $patchParams = (@{ includeDocker = $true; dockerDebDir = $maintDebSrc; fromZip = $maintZipSrc } | ConvertTo-Json -Compress)
+            $patchParamsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($patchParams))
+            $subOut = & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $maintRelDir 'oscar-maintenance-gui.ps1') -DispatchAction patch -ActionParamsBase64 $patchParamsB64 -DryRun -NoElevate
+            Assert-True ($LASTEXITCODE -eq 0) "Broker dry-run patch submission failed: $($subOut -join ' ')"
+            $subObj = ($subOut -join "`n") | ConvertFrom-Json
+            Assert-True (-not [string]::IsNullOrWhiteSpace($subObj.RequestId)) 'Broker submission did not return RequestId.'
+            $stagedDeb = Join-Path $maintQueueDir ("staging\" + $subObj.RequestId + "\debs\docker-ce_test.deb")
+            $stagedZip = Join-Path $maintQueueDir ("staging\" + $subObj.RequestId + "\bundle\oscar-4.4.5.zip")
+            $stagedSig = "$stagedZip.sig"
+            Assert-True (Test-Path -LiteralPath $stagedDeb -PathType Leaf) "Broker did not stage offline .deb into admin queue staging: $stagedDeb"
+            Assert-True ((Test-Path -LiteralPath $stagedZip -PathType Leaf) -and (Test-Path -LiteralPath $stagedSig -PathType Leaf)) "Broker did not stage offline .zip + .sig into admin queue staging: $stagedZip"
+
+            # Inject a non-allowlisted evil request directly into requests/ to verify worker rejects it cleanly
+            $evilId = [Guid]::NewGuid().ToString('D')
+            $evilReqPath = Join-Path $maintQueueDir "requests\$evilId.json"
+            $evilJson = (@{ schemaVersion = 1; requestId = $evilId; action = 'arbitrary-shell'; params = @{}; submittedByAccount = 'TEST\Admin'; submittedBySid = 'S-1-5-21-1-2-3-500' } | ConvertTo-Json -Compress)
+            [IO.File]::WriteAllText($evilReqPath, $evilJson, (New-Object System.Text.UTF8Encoding($false)))
+
+            & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $maintRelDir 'oscar-maintenance-gui.ps1') -WorkerProcessQueue -DryRun -NoElevate | Out-Null
+            Assert-True ($LASTEXITCODE -eq 0) "Broker worker -WorkerProcessQueue -DryRun failed (exit $LASTEXITCODE)."
+
+            $goodRes = ([IO.File]::ReadAllText((Join-Path $maintQueueDir "results\$($subObj.RequestId).json"))) | ConvertFrom-Json
+            Assert-True ($goodRes.status -eq 'COMPLETED' -and $goodRes.exitCode -eq 0) "Expected good broker result COMPLETED/0, got $($goodRes | ConvertTo-Json -Compress)."
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $maintQueueDir "staging\$($subObj.RequestId)"))) 'Worker did not clean up per-request staging directory after execution.'
+
+            $evilRes = ([IO.File]::ReadAllText((Join-Path $maintQueueDir "results\$evilId.json"))) | ConvertFrom-Json
+            Assert-True ($evilRes.status -eq 'FAILED' -and $evilRes.summary -like '*non-allowlisted*') "Worker failed to reject non-allowlisted action: $($evilRes | ConvertTo-Json -Compress)."
+
+            $auditFile = Join-Path $maintQueueDir 'audit.jsonl'
+            Assert-True (Test-Path -LiteralPath $auditFile -PathType Leaf) 'Broker worker did not write audit.jsonl.'
+            $auditLines = @([IO.File]::ReadAllLines($auditFile) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            Assert-True ($auditLines.Count -ge 2) "Expected >= 2 audit records in audit.jsonl, found $($auditLines.Count)."
+
+            # Functional test: oscar-update.ps1 WAITING_FOR_BACKUP + cancel-wait.json -> CANCELLED
+            $updIpc = Join-Path $maintRelDir 'host-ipc\update-control'
+            New-Item -ItemType Directory -Path $updIpc -Force | Out-Null
+            $busyFile = Join-Path $maintTestRoot 'win-backup.busy'
+            [IO.File]::WriteAllText($busyFile, "active`n", (New-Object System.Text.UTF8Encoding($false)))
+            $prevUpdBusy = $env:OSCAR_UPDATE_SIMULATE_BUSY_FILE
+            $prevUpdPoll = $env:OSCAR_UPDATE_WAIT_POLL_SECONDS
+            $prevUpdCtrl = $env:OSCAR_UPDATE_CONTROL_DIR
+            try {
+                $env:OSCAR_UPDATE_SIMULATE_BUSY_FILE = $busyFile
+                $env:OSCAR_UPDATE_WAIT_POLL_SECONDS = '1'
+                $env:OSCAR_UPDATE_CONTROL_DIR = $updIpc
+                $updProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $maintRelDir 'oscar-update.ps1'), 'apply', '-Version', '4.4.5', '-WaitForBackupSeconds', '30') -PassThru -WindowStyle Hidden
+                $sawWait = $false
+                for ($wi = 0; $wi -lt 40; $wi++) {
+                    Start-Sleep -Milliseconds 250
+                    $stPath = Join-Path $updIpc 'status.json'
+                    if (Test-Path -LiteralPath $stPath -PathType Leaf) {
+                        $stTxt = [IO.File]::ReadAllText($stPath)
+                        if ($stTxt -like '*"WAITING_FOR_BACKUP"*') {
+                            $sawWait = $true
+                            [IO.File]::WriteAllText((Join-Path $updIpc 'cancel-wait.json'), '{"requestId":"active","requestedBy":"test-admin"}', (New-Object System.Text.UTF8Encoding($false)))
+                            break
+                        }
+                    }
+                }
+                Assert-True $sawWait 'oscar-update.ps1 did not enter WAITING_FOR_BACKUP while busy marker was present.'
+                $exited = $updProc.WaitForExit(15000)
+                Assert-True ($exited -and $updProc.ExitCode -eq 0) "oscar-update.ps1 did not exit cleanly after cancel-wait.json (exited=$exited code=$($updProc.ExitCode))."
+                $finalSt = ([IO.File]::ReadAllText((Join-Path $updIpc 'status.json'))) | ConvertFrom-Json
+                Assert-True ($finalSt.state -eq 'CANCELLED' -and $finalSt.cancellable -eq $false) "Expected final state CANCELLED/cancellable=false, got $($finalSt | ConvertTo-Json -Compress)."
+            } finally {
+                $env:OSCAR_UPDATE_SIMULATE_BUSY_FILE = $prevUpdBusy
+                $env:OSCAR_UPDATE_WAIT_POLL_SECONDS = $prevUpdPoll
+                $env:OSCAR_UPDATE_CONTROL_DIR = $prevUpdCtrl
+            }
+        } finally {
+            $env:OSCAR_MAINTENANCE_QUEUE_DIR = $prevMaintQueue
+            $env:OSCAR_MAINTENANCE_SHORTCUT_PATH = $prevMaintLnk
+            $env:OSCAR_MAINTENANCE_SKIP_TASK = $prevMaintSkipTask
+        }
     }
 
     Write-Host 'OSCAR Windows PowerShell 5.1 storage safety tests passed.' -ForegroundColor Green
 } finally {
+    if ($null -eq $savedRuntimeManifestEnv) { Remove-Item Env:OSCAR_RUNTIME_MANIFEST_PATH -ErrorAction SilentlyContinue } else { $env:OSCAR_RUNTIME_MANIFEST_PATH = $savedRuntimeManifestEnv }
     Remove-Item Env:OSCAR_STORAGE_TEST_MODE -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $temporaryRoot) { Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction SilentlyContinue }
     if ($createdDockerGroup) { & net.exe localgroup docker-users /delete *> $null }

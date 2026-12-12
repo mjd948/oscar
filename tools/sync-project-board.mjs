@@ -388,10 +388,10 @@ const BOARD_ITEMS = [
     { repo: 'ORNL/oscar', kind: 'pr', number: 253, targetColumn: 'Done' },
     { repo: 'ORNL/oscar', kind: 'pr', number: 254, targetColumn: 'Done' },
 
-    // Incorporated (Milestone #16 — v4.4.0 Gelato: SCADA-Grade Unattended Field Robustness, Flat-Dir Sharding & Hands-Off Windows Runtime)
-    { repo: 'ORNL/oscar', kind: 'pr', number: 227, targetColumn: 'Todo' },
-    { repo: 'ORNL/oscar', kind: 'pr', number: 228, targetColumn: 'Todo' },
-    { repo: 'ORNL/oscar', kind: 'pr', number: 229, targetColumn: 'Todo' },
+    // Incorporated (Milestone #16 — v4.4.0–v4.4.4 Gelato: SCADA-Grade Unattended Field Robustness, Flat-Dir Sharding, Hands-Off Windows Runtime & Single-Pass Streaming Backup/Verify)
+    { repo: 'ORNL/oscar', kind: 'pr', number: 227, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 228, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 229, targetColumn: 'Done' },
     { repo: 'ORNL/osh-core', kind: 'pr', number: 21, targetColumn: 'Done' },
     { repo: 'ORNL/osh-addons', kind: 'pr', number: 46, targetColumn: 'Done' },
     { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 150, targetColumn: 'Done' },
@@ -415,6 +415,31 @@ const BOARD_ITEMS = [
     { repo: 'ORNL/oscar', kind: 'issue', number: 259, targetColumn: 'Done' },
     { repo: 'ORNL/oscar', kind: 'issue', number: 260, targetColumn: 'Done' },
     { repo: 'ORNL/oscar', kind: 'issue', number: 261, targetColumn: 'Done' },
+
+    // Incorporated (v4.4.4 Gelato — Single-Pass Streaming Backup/Verify #277 & /lane-view SWR Chart Blanking Fix #145)
+    { repo: 'ORNL/oscar', kind: 'issue', number: 277, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 278, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 159, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'issue', number: 145, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 146, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 120, targetColumn: 'Done' },
+
+    // Incorporated (v4.4.5 Gelato — Dedicated-Admin Windows GUI Maintenance Utility, Multi-Admin S4U Broker & Queued Backup-Wait Upgrades #274)
+    { repo: 'ORNL/oscar', kind: 'issue', number: 274, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 279, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 160, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 147, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 121, targetColumn: 'Done' },
+
+    // Incorporated (v4.4.6 Gelato — Windows 11 wsl-native Visual Media Refresh #275 & Backup-Cleanup Fast-Path)
+    { repo: 'ORNL/oscar', kind: 'issue', number: 275, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-video-guides', kind: 'pr', number: 25, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 161, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 154, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 122, targetColumn: 'Done' },
+
+    // Active / Upcoming Post-v4.4.6 Waves
+    { repo: 'ORNL/oscar', kind: 'issue', number: 276, targetColumn: 'Todo' },
 ];
 
 function ghGraphql(query, variables = {}) {
