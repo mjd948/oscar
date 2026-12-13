@@ -1415,34 +1415,61 @@ cd /opt/oscar/oscar-4.4.4-mjd948.1 && bash oscar.sh start
 Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.4.4-mjd948.1 dir
 and run `systemctl daemon-reload`.
 
-## Update to 4.5.0 (ORNL merge, by hand): prepared 2026-12-13, not yet deployed
-Live is `/opt/oscar/oscar-4.4.7-mjd948.1` (tag `v4.4.7-mjd948.1`). ORNL 4.5.0 (tag `v4.5.0`, oscar `3f8417c`;
-4.4.8 and 4.4.9 come with it) retires the Vaadin SensorHub admin (`/sensorhub/admin`) for the viewer's `/admin`
-console and the `/sensorhub/oscar/admin/*` API. Its Mobile Detectors API only knew the RS-350 and D5, so it
-refused our phone lanes, and with the Vaadin console gone nothing could make a phone's `mobile-ingest` account.
-`main` now has the merge and our fixes, so the build is ready and only the deployment remains:
+## Update to 4.5.0 (ORNL merge, by hand): live deployment (2026-12-13)
+The live build before this was `/opt/oscar/oscar-4.4.7-mjd948.1` (tag `v4.4.7-mjd948.1`); `main` contains it in every
+repo. ORNL 4.5.0 (tag `v4.5.0`, oscar `3f8417c`; 4.4.8 and 4.4.9 come with it) retires the Vaadin SensorHub admin
+(`/sensorhub/admin`) for the viewer's `/admin` console and the `/sensorhub/oscar/admin/*` API. Its Mobile Detectors
+API only knew the RS-350 and D5, so it refused our phone lanes, and with the Vaadin console gone nothing could make a
+phone's `mobile-ingest` account. The merge and our fixes were done by hand (mjd948/osh-oakridge-modules#7,
+mjd948/oscar-viewer#2, mjd948/oscar#3); the nightly job then ran on `nightly/v4.5.0` (= `main`) on Mike's request.
+4.4.8/4.4.9 on Linux: only the dashboard exception-strip dark-mode contrast, localized default SOP playbook and
+dependency updates (the rest is the macOS `oscar-linux` VM). No `.env` keys changed except `OSCAR_VERSION`.
 
-- **Pins:** parent `main` (merge of `v4.5.0`, mjd948/oscar#3), modules `31494b64` (mjd948/osh-oakridge-modules#7:
-  4.5.0 merge, phone lanes in the admin API, the Users page makes `mobile-ingest` accounts), viewer `e0865870`
-  (mjd948/oscar-viewer#2: phone option in Mobile Detectors, Phone Upload role on Users), osh-core `3c1b0ac0` and
-  osh-addons `69e0870a` unchanged. CI green on all three (modules: `:sensorhub-service-oscar` and
-  `:sensorhub-security-basic-session` tests incl. `AdminMobilePhoneDetectorTest`, `PhoneUploadAccountTest`;
-  viewer: build, lint and the component suite; oscar: connected release build and storage suites). The viewer's
-  `dependency-review` check cannot run on the private fork (dependency graph off), unrelated.
-- **What live should notice:** on first boot `LegacyAdminConfigMigrator` strips the `AdminUIConfig` /
-  `AdminUIModule` entry (with our custom phone form) from live `config.json`, after writing a `0600` timestamped
-  `.bak` beside it. The phone lane, its `PhoneRPMConfig` settings, the `mobile-ingest` role and the phone account
-  are untouched. `/sensorhub/admin` stops answering; use `/admin`. Check `.env` against 4.5.0's template with
-  `merge-env.py` as usual.
-- **Rehearsal and health gate as for 4.4.7**, plus: `/admin` loads; Mobile Detectors lists the phone lane as
-  `OSCAR_MIKE_PHONE` with its upload path, and Edit shows Allowed Users / Silence Timeout with no host or port;
-  saving it succeeds; the Pixel's Test connection still says connected and a live upload shows on the map; on
-  Users, the phone account shows as OSCAR-MIKE Phone Upload; `config.json` keeps the `mobile-ingest` role.
-- Run `oscar.sh upgrade` with `OSCAR_UPDATE_SKIP_PRUNE=1` and take the usual
-  `/opt/oscar/snapshots/pre-v4.5.0-mjd948.1` snapshot first, so the 4.4.7 rollback below stays possible.
+- **Pins:** parent `nightly/v4.5.0` (merge of `v4.5.0`, mjd948/oscar#3), modules `080b1b99` (#7 at `31494b64`: 4.5.0
+  merge, phone lanes in the admin API, the Users page makes `mobile-ingest` accounts; plus the build's synced copy of
+  `README-mobile-detector.md` in `src/main/resources`), viewer `e0865870` (#2: phone option in Mobile Detectors,
+  Phone Upload role on Users), osh-core `3c1b0ac0` (contains ORNL's `22e8cf36`), osh-addons `69e0870a` and
+  video-guides `eb9be768` = ORNL's pins.
+- **Release:** `oscar-4.5.0-mjd948.1.zip`, SHA-256 `dda0efb74289f451…`.
+- **Checks before the build:** viewer lint/tsc, 619/619 component tests (73 specs), build; phone contract check OK
+  (7 tests); release metadata + 4 node tests; gradle modules/osh-core/RS-350 941 (18 skipped; incl.
+  `AdminMobilePhoneDetectorTest` and 18 phone-driver tests) with the root-only
+  `HostAdminBridgeAndServletTest > rejectsOversizedFilesAndCleansUpSecretsOnWriteFailure`; PostGIS 170 with the 7
+  root-only failures plus the 2 knock-ons, which pass alone. All 10 fail identically on a clean ORNL v4.5.0 checkout.
+  PostGIS tiered 107/107 (on `oscar-postgis:4.4.7`). `:sensorhub-webui-oscar:test` is gone with the Vaadin module.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.4.7-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video, Patrol 1 moving) | |
+| stop, snapshot, `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` | healthy on 4.5.0; disk peak 64.7 % (Cypress cache removed first) | 5 s + 1 s (91 MB) + 123 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass (routes 30/30) | |
+| `/admin` (`tools/live-upgrade/admin-phone-check.mjs`, `SAVE=1`) | loads; Mobile Detectors lists Phone 1 as `OSCAR_MIKE_PHONE` at `/sensorhub/buckets/mobile/PHONE1`; Edit shows Allowed Users / Silence Timeout, no host/port; Save and apply succeeds; Users shows `phone1` as OSCAR-MIKE Phone Upload | |
+| migration | `LegacyAdminConfigMigrator` removed 1 `AdminUIModule` entry with a `0600` `.bak`; phone lane, `mobile-ingest` role and `phone1` unchanged after the save; `/sensorhub/admin` -> 302 `/admin/`, `/sensorhub/admin/*` -> 404 | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded (one WebID-attach NPE at start, as before) | |
+| rollback: stop, restore, start 4.4.7-mjd948.1 | healthy, new occupancies, 0 ERROR; the snapshot's `config.json` brings the Vaadin admin back (200) | 6 s + 0 s + 59 s |
+
+**Live:** `/opt/oscar/oscar-4.5.0-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/
+`secrets/`/`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled,
+`OSCAR_GUI_UPDATE=disabled`, `OSCAR_KEEP_PRIOR_RELEASES=1` kept). New version, so no re-tagging. Images pre-built
+beside live. `config.json` saved to `/opt/oscar/snapshots/config.json.pre-v4.5.0-mjd948.1`.
+Outage 19:30:10–19:33:45 UTC (215 s): `oscar.sh stop` 6 s, snapshot `/opt/oscar/snapshots/pre-v4.5.0-mjd948.1`
+35 s (847 MB), `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` 174 s. The upgrade re-pointed all five units that named
+the 4.4.7 dir (host-admin agent, host-health, sandbox agent, usb-backup agent and status); `daemon-reload` run.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before
+(the 4 NSDD Site Sim portal lanes online with video; Patrol 1 offline before and after, its site simulator is down);
+`check-event-log-paging`, `check-gateway-routes` 30/30 and `archive verify` pass; 0 "mutable and immutable"; new
+occupancies on all four portal lanes from 19:31 UTC. The only ERROR lines are Patrol 1's RS-350 retrying its offline
+site simulator. 4.5.0 read-only checks (no saves on live): `/admin` loads; Mobile Detectors lists Phone 1 as
+`OSCAR_MIKE_PHONE` (STARTED) and Edit shows Allowed Users / Silence Timeout with no host or port; Users shows `phone1`
+as OSCAR-MIKE Phone Upload; `config.json` keeps the `mobile-ingest` role, `phone1` and the phone lane
+(`allowedUsers ["phone1"]`, 30 s); the migrator removed the Vaadin entry and wrote `config.json.bak.20261213193109`;
+`/sensorhub/admin` redirects to `/admin/`. Still to check by Mike on the Pixel: Test connection and a live upload.
 
 **Rollback** (only together with the snapshot; restore `config.json` from the snapshot, not the migrator's
-`.bak`, since 4.4.7 still loads the Vaadin entry):
+`.bak`, since 4.4.7 still loads the Vaadin entry; anything recorded on 4.5.0 since 19:33 is lost):
 ```bash
 cd /opt/oscar/oscar-4.5.0-mjd948.1 && bash oscar.sh stop
 bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.5.0-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
