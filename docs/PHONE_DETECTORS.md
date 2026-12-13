@@ -36,18 +36,24 @@ into the `oscar_oscar_state` volume as uid 10001, mode 600, start it again).
 
 ## A lane per phone
 
-In the SensorHub admin console, Sensors → Add New Module → **Mobile Detector System**:
+In the viewer's admin console (`/admin`, OSCAR 4.5 and later), **Mobile Detectors** → **Add Mobile
+Detector**:
 
-- **Module Name**: 12 characters or fewer, as for every lane.
-- **UniqueID**: the phone's lane key, the same text as "Lane" in the phone's OSCAR settings.
-  1–64 letters, digits, `.`, `_` or `-`, starting with a letter or digit. The lane's system UID
-  becomes `urn:osh:system:lane:<UniqueID>` and its phone driver `urn:osh:sensor:phone:<UniqueID>`.
-- **Detector Connection** → Modify → **OSCAR-MIKE Phone**. There is no host or port. Set:
-  - **Allowed Users**: the phone's user name. With the list empty, any user allowed to create in
-    the `mobile` bucket may post to the lane.
-  - **Silence Timeout (s)**: how long without a live upload before the lane shows offline (30).
-  - **Automatic Web-ID** and **Web-ID DRF**: send each alarm spectrum to Web-ID. Off by default;
-    the node needs internet access for it. The phone can also ask for it per event.
+- **Name**: 12 characters or fewer, as for every lane. The console makes the lane's UniqueID from
+  it ("Phone 1" becomes `phone-1`); that is the phone's lane key, the text for "Lane id on the
+  server" in the phone's OSCAR settings. After you create the lane, the console says the key, and
+  the table shows the upload path `/sensorhub/buckets/mobile/<key>`. A lane key is 1–64 letters,
+  digits, `.`, `_` or `-`, starting with a letter or digit. The lane's system UID becomes
+  `urn:osh:system:lane:<key>` and its phone driver `urn:osh:sensor:phone:<key>`.
+- **Detector type**: **OSCAR-MIKE Phone**. There is no host or port.
+
+Then **Edit** the new lane to set the phone's settings under its detector:
+
+- **Allowed Users**: the phone's user name. With the list empty, any user allowed to create in
+  the `mobile` bucket may post to the lane.
+- **Silence Timeout (s)**: how long without a live upload before the lane shows offline (30).
+- **Automatic Web-ID** and **Web-ID DRF**: send each alarm spectrum to Web-ID. Off by default;
+  the node needs internet access for it. The phone can also ask for it per event.
 
 The lane needs no occupancy process and no cameras: the phone sends its alarms as finished events.
 
@@ -56,10 +62,12 @@ The lane needs no occupancy process and no cameras: the phone sends its alarms a
 Give each phone its own account with only the `mobile-ingest` role, so a lost phone can post to
 its lane and nothing else (not the Connected Systems API, other buckets or other lanes).
 
-The viewer's Users page offers only the admin, operator and viewer roles, so create this account
-in the SensorHub admin console instead: Security → **Users** → add a user with the phone's name, a
-password of 14 or more characters, and the role `mobile-ingest`. Then add the name to the lane's
-**Allowed Users**.
+On the viewer's Users page, **Add User** with the phone's name and the role **OSCAR-MIKE Phone
+Upload** (`mobile-ingest`). Let it generate a password or give one of 14 or more characters. The
+account gets no operational views, no web sign-in invite, and is never asked to change its
+password (the phone could not, and Basic sign-in is refused while a change is pending). The node's
+security realm must define the `mobile-ingest` role (`dist/config/standard/config.json` does);
+without it the Users page says so. Then add the name to the lane's **Allowed Users**.
 
 On the phone, enter the node's address, the lane key, this user and its password, and use **Test
 connection**. The phone sends Basic credentials until the node sets an `OSCAR_SESSION` cookie,

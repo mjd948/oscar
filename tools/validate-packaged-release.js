@@ -116,6 +116,7 @@ const expected = [
     'oscar-ups.sh', 'oscar-ups.ps1',
     'oscar-host-health.sh', 'oscar-host-health.ps1',
     'oscar-host-admin.sh', 'oscar-host-admin.ps1',
+    'oscar-macos-vm.sh',
     'compose.rpm-proxy.yaml', 'oscar-rpm-proxy.sh', 'oscar-rpm-proxy.ps1',
     'docker/rpm-proxy/Dockerfile', 'docker/rpm-proxy/oscar_rpm_proxy/main.py',
     'oscar-storage.sh', 'oscar-storage.ps1', 'oscar-usb-backup.sh', 'oscar-usb-backup.ps1', 'oscar-usb-backup-engine.sh',
@@ -144,6 +145,7 @@ const expected = [
     'documentation/STORAGE_OPERATIONS.md', 'documentation/DIAGNOSTICS_AND_FLIGHT_RECORDER.md',
     'documentation/REGRESSION_AND_RELEASE_CERTIFICATION.md',
     'documentation/UBUNTU_FIELD_SETUP_GUIDE.md',
+    'documentation/MACOS_DEPLOYMENT_GUIDE.md',
     'documentation/CONTINUAL_AND_USB_BACKUP_GUIDE.md',
     'documentation/PLUGGABLE_EXTENSIONS_GUIDE.md',
     'documentation/CARGO_UFF_INTEGRATION.md',
@@ -297,7 +299,15 @@ if (offline) {
     }
     if (standardConfig) {
         const modules = Array.isArray(standardConfig) ? standardConfig : [];
+        const legacyAdminUi = modules.filter(module =>
+            /AdminUI/i.test(String(module?.objClass || '')) || /AdminUI/i.test(String(module?.moduleClass || '')));
+        if (legacyAdminUi.length > 0) {
+            fail('osh-node-oscar/config.json must not include retired Vaadin 8 AdminUIConfig / AdminUIModule entries');
+        }
         const oscarServiceConfig = modules.find(module => module?.objClass === 'com.botts.impl.service.oscar.OSCARServiceConfig');
+        if (!oscarServiceConfig?.deploymentName || !String(oscarServiceConfig.deploymentName).includes(version)) {
+            fail(`osh-node-oscar/config.json OSCARServiceConfig.deploymentName must reference OSCAR ${version}`);
+        }
         const tieredDatabaseConfig = modules.find(module =>
             module?.dbConfig?.objClass === 'org.sensorhub.impl.datastore.postgis.database.OscarTieredObsSystemDatabaseConfig')?.dbConfig;
         const archiveConfig = tieredDatabaseConfig?.archive;
@@ -407,6 +417,17 @@ function walk(directory) {
 }
 walk(root);
 
+const gatewayConfPath = path.join(root, 'docker', 'gateway', 'default.conf');
+if (fs.existsSync(gatewayConfPath)) {
+    const gatewayConf = fs.readFileSync(gatewayConfPath, 'utf8');
+    if (!gatewayConf.includes('location ^~ /sensorhub/oscar/admin/')) {
+        fail('docker/gateway/default.conf must route /sensorhub/oscar/admin/ to OSCAR Admin API');
+    }
+    if (!gatewayConf.includes('location = /sensorhub/admin') || !gatewayConf.includes('return 302 /admin/;')) {
+        fail('docker/gateway/default.conf must redirect retired /sensorhub/admin bookmarks to /admin/ (HTTP 302)');
+    }
+}
+
 const forbidden = [
     /(^|\/)\.env$/,
     /(^|\/)(?:secrets|tls|data|backups|pgdata|ups)(?:\/|$)/,
@@ -425,6 +446,7 @@ const forbidden = [
     /(^|\/)(?:CMU_metric\.csv|featureBuilderVM250\.xml|vm250Transform\.xml|vm250LaneConfigurations\.csv|vm250LaneDatabase\.xml|vm250Queries\.bak|vm250RecordDatabase\.xml|vm250RecordManipulator\.xml|vm250StandardFeatureExtractor\.xml|vm250VehicleClassifier\.xml\.gz|vm250Analysis\.xml|(?:multi_site|uber_SSL_model)_(?:un)?collimated\.txt)$/i,
     /(^|\/)osh-node-oscar\/config(?:\/|$)/,
     /(^|\/)eml-plugin(?:\/|$)/,
+    /(^|\/)osh-node-oscar\/lib\/(?:vaadin|gwt|atmosphere|sensorhub-webui-)[^/]*\.jar$/i,
 ];
 const allowedOfflineFiles = new Set(['offline-images.tar', 'SHA256SUMS']);
 for (const relative of files) {
