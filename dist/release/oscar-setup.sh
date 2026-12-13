@@ -47,6 +47,9 @@ case "$command_name" in
     host-check|prepare-host|identify-nics|stage-site-network|apply-site-network|rollback-network|discover-devices)
         exec bash "$script_dir/configure-ubuntu-host.sh" "$command_name" "$@"
         ;;
+    macos)
+        exec bash "$script_dir/oscar-macos-vm.sh" "$@"
+        ;;
 esac
 
 hostname_value=''
@@ -69,6 +72,8 @@ log_tail=200
 log_tail_explicit=false
 log_follow=false
 support_output_path=''
+site_reference_format='html'
+site_reference_lang='en'
 reset_user='admin'
 reset_must_change=false
 reset_password_stdin=false
@@ -98,6 +103,7 @@ OSCAR deployment administration
   sudo ./oscar.sh upgrade [--backup-mode disabled|single] [--backup-dir ABSOLUTE_PATH]
   sudo ./oscar.sh logs [--service all|oscar|postgres|gateway] [--tail 200] [--follow]
   sudo ./oscar.sh support-bundle [--tail 2500] [--output PATH]
+  sudo ./oscar.sh site-reference [--format html|json] [--lang en] [--output PATH]
   sudo ./oscar.sh backup
   sudo ./oscar.sh backup-verify BACKUP_ID
   sudo ./oscar.sh restore --backup BACKUP_ID --confirm BACKUP_ID
@@ -154,7 +160,9 @@ while (($#)); do
         --service) log_service=${2:?missing service}; shift 2 ;;
         --tail) log_tail=${2:?missing tail count}; log_tail_explicit=true; shift 2 ;;
         --follow) log_follow=true; shift ;;
-        --output|--destination) support_output_path=${2:?missing output path}; shift 2 ;;
+        --output|--destination|-o) support_output_path=${2:?missing output path}; shift 2 ;;
+        --format) site_reference_format=${2:?missing format}; shift 2 ;;
+        --lang) site_reference_lang=${2:?missing language code}; shift 2 ;;
         --user) reset_user=${2:?missing username}; shift 2 ;;
         --must-change) reset_must_change=true; shift ;;
         --password-stdin) reset_password_stdin=true; shift ;;
@@ -183,7 +191,7 @@ require_admin() {
 
 require_supported_storage_host() {
     [[ $(uname -s) != Darwin ]] ||
-        fail "OSCAR $(release_version) storage deployment is not supported on macOS Docker Desktop because its unprivileged bind-mount transport cannot preserve both service write access and administrator-only root identity protection. Use Ubuntu 24.04/26.04 LTS or Windows."
+        fail "OSCAR $(release_version) storage deployment is not supported on macOS Docker Desktop because its unprivileged bind-mount transport cannot preserve both service write access and administrator-only root identity protection. On macOS, run 'bash oscar.sh macos provision' followed by 'bash oscar.sh init' to deploy inside the dedicated OSCAR Linux Apple vz VM with native ext4 storage, or use Ubuntu 24.04/26.04 LTS or Windows."
 }
 
 offline_manifest_hash() {
@@ -812,6 +820,45 @@ ensure_host_ipc_directories() {
     chmod 0750 "$ipc_root"
 }
 
+ensure_deployment_storage_lock() {
+    local dep_id lock_dir lock_file
+    dep_id=$(get_env_value OSCAR_DEPLOYMENT_ID)
+    [[ $dep_id =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || return 0
+    if [[ -n ${OSCAR_STORAGE_LOCK_DIR:-} ]]; then
+        lock_dir=$OSCAR_STORAGE_LOCK_DIR
+    else
+        case $(uname -s) in
+            Linux) lock_dir=/run/lock/oscar-storage ;;
+            Darwin) lock_dir=/private/var/run/oscar-storage ;;
+            *) lock_dir=/var/run/oscar-storage ;;
+        esac
+    fi
+    if [[ -e $lock_dir || -L $lock_dir ]]; then
+        [[ -d $lock_dir && ! -L $lock_dir ]] || fail "Storage lock directory is unsafe: $lock_dir"
+    else
+        (umask 077; mkdir -p "$lock_dir") || fail "Cannot create storage lock directory: $lock_dir"
+    fi
+    chmod 0700 "$lock_dir"
+    lock_file="$lock_dir/$dep_id.lock"
+    if [[ -e $lock_file || -L $lock_file ]]; then
+        [[ -f $lock_file && ! -L $lock_file ]] || fail "Storage administration lock is not a regular file: $lock_file"
+    else
+        (umask 077; : >"$lock_file") || fail "Cannot create storage administration lock: $lock_file"
+    fi
+    chmod 0600 "$lock_file"
+    if [[ $(uname -s) == Linux && ${EUID:-$(id -u)} -eq 0 && -d /etc/tmpfiles.d && ! -L /etc/tmpfiles.d && -z ${OSCAR_STORAGE_LOCK_DIR:-} ]]; then
+        if [[ ! -f /etc/tmpfiles.d/oscar-storage.conf ]]; then
+            printf 'd /run/lock/oscar-storage 0700 root root -\n' >/etc/tmpfiles.d/oscar-storage.conf
+            chmod 0644 /etc/tmpfiles.d/oscar-storage.conf
+        fi
+        local dep_tmpfile="/etc/tmpfiles.d/oscar-storage-${dep_id}.conf"
+        if [[ ! -L $dep_tmpfile ]]; then
+            printf 'f /run/lock/oscar-storage/%s.lock 0600 root root -\n' "$dep_id" >"$dep_tmpfile"
+            chmod 0644 "$dep_tmpfile"
+        fi
+    fi
+}
+
 assert_deployment_paths_safe() {
     local directory leaf ipc_root sub
     assert_safe_creatable_directory_path "$script_dir"
@@ -1173,7 +1220,7 @@ sync_local_firefox_tls_policy() {
     url_host=$(tls_url_host "$host")
     [[ $port == 443 ]] || port_suffix=":${port}"
     console_url="https://${url_host}${port_suffix}/"
-    admin_url="https://${url_host}${port_suffix}/sensorhub/admin"
+    admin_url="https://${url_host}${port_suffix}/admin/"
 
     python3 - "$cert_src" "$policies_dir" "$console_url" "$admin_url" <<'PY' || rc=$?
 import errno
@@ -1317,7 +1364,7 @@ def main() -> int:
         policies["ManagedBookmarks"] = [
             {"toplevel_name": "OSCAR"},
             {"name": "OSCAR Console", "url": console_url},
-            {"name": "SensorHub Admin", "url": admin_url},
+            {"name": "OSCAR Admin", "url": admin_url},
         ]
         existing["policies"] = policies
         policy_bytes = (json.dumps(existing, indent=2) + "\n").encode("utf-8")
@@ -1568,6 +1615,92 @@ finalize_pending_fresh_init() {
     [[ $postgres_label == "$expected_version" && $postgres_profile == "$expected_version" ]] ||
         fail "The selected PostGIS image does not carry the OSCAR $expected_version storage-profile labels."
     write_init_receipt "$deployment_id" COMPLETE
+}
+
+export_site_reference() {
+    local fmt lang ts_compact target_path target_parent tmp_out ver image_ref
+    fmt=$(printf '%s' "$site_reference_format" | tr '[:upper:]' '[:lower:]')
+    [[ $fmt == html || $fmt == json ]] || fail '--format must be html or json.'
+    lang=${site_reference_lang:-en}
+    [[ $lang =~ ^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$ ]] || fail "Invalid --lang code: $lang"
+
+    require_docker
+    configured || fail 'Run init before exporting the Site Architecture & Network Reference.'
+    assert_deployment_paths_safe
+
+    image_ref=$(oscar_image)
+    container_image_exists "$image_ref" || fail "Required OSCAR image is not available locally: $image_ref"
+    ver=$(release_version 2>/dev/null || echo '')
+
+    ts_compact=$(date -u +%Y%m%dT%H%M%SZ)
+    if [[ -z $support_output_path ]]; then
+        local default_dir
+        default_dir=$(dirname "$script_dir")
+        if [[ -z $default_dir || $default_dir == / || ! -w $default_dir ]]; then
+            default_dir=${TMPDIR:-/tmp}
+        fi
+        target_path="${default_dir%/}/oscar-site-reference-${lang}-${ts_compact}.${fmt}"
+    elif [[ -d $support_output_path ]]; then
+        target_path="${support_output_path%/}/oscar-site-reference-${lang}-${ts_compact}.${fmt}"
+    else
+        target_path=$support_output_path
+    fi
+    target_parent=$(dirname "$target_path")
+    mkdir -p "$target_parent"
+    target_parent=$(CDPATH= cd -- "$target_parent" && pwd -P)
+    target_path="$target_parent/$(basename "$target_path")"
+    if [[ -f $script_dir/SHA256SUMS && ( $target_path == "$script_dir"/* || $target_path == "$script_dir" ) ]]; then
+        fail 'Choose an --output path outside the offline bundle directory so SHA256SUMS verification remains intact.'
+    fi
+    [[ ! -L $target_path ]] || fail "Site reference output path must not be a symlink: $target_path"
+
+    heading 'Generating zero-secret Site Architecture & Network Reference'
+
+    local -a docker_args=(
+        run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges
+        --tmpfs /tmp:rw,noexec,nosuid,nodev
+        --workdir /tmp
+        --entrypoint java
+        --volume oscar_oscar_state:/var/lib/oscar:ro
+    )
+    local -a cli_args=(
+        -Xms32m -Xmx256m -Djava.io.tmpdir=/tmp
+        -cp '/opt/oscar/lib/*'
+        com.botts.impl.service.oscar.admin.siteref.SiteReferenceCli
+        --config /var/lib/oscar/config.json
+        --format "$fmt"
+        --lang "$lang"
+    )
+    if [[ -n $ver ]]; then
+        cli_args+=(--version "$ver")
+    fi
+    if [[ -d $script_dir/host-health && ! -L $script_dir/host-health ]]; then
+        docker_args+=(--volume "$script_dir/host-health:/run/oscar-host-health:ro")
+        cli_args+=(--host-health /run/oscar-host-health/status.json)
+    fi
+    if [[ -d $script_dir/ups && ! -L $script_dir/ups ]]; then
+        docker_args+=(--volume "$script_dir/ups:/run/oscar-ups:ro")
+        cli_args+=(--ups-status /run/oscar-ups/status.json)
+    fi
+    if [[ -f $script_dir/tls/server.crt && ! -L $script_dir/tls/server.crt ]]; then
+        docker_args+=(--volume "$script_dir/tls:/tls:ro")
+        cli_args+=(--tls-cert /tls/server.crt)
+    fi
+
+    tmp_out=$(mktemp "${target_parent}/.oscar-site-reference.XXXXXX")
+    cleanup_site_ref_tmp() { local rc=$?; set +e; [[ -z ${tmp_out:-} ]] || rm -f -- "$tmp_out"; return "$rc"; }
+    trap cleanup_site_ref_tmp EXIT
+
+    docker "${docker_args[@]}" "$image_ref" "${cli_args[@]}" >"$tmp_out" ||
+        fail 'Zero-secret Site Architecture & Network Reference generation failed.'
+    [[ -s $tmp_out ]] || fail 'Site Architecture & Network Reference output was empty.'
+    chmod 0644 "$tmp_out"
+    mv -f -- "$tmp_out" "$target_path"
+    tmp_out=''
+    trap - EXIT
+
+    printf 'Site Architecture & Network Reference written to: %s\n' "$target_path"
+    printf 'Redaction status: verified zero secrets (credentials, passwords, tokens, private keys, and RTSP userinfo excluded).\n'
 }
 
 export_host_support_bundle() {
@@ -2166,6 +2299,7 @@ case "$command_name" in
             || fail "Unknown IANA timezone: $timezone_value"
         set_env_value OSCAR_TIMEZONE "$timezone_value"
         bash "$script_dir/oscar-storage.sh" prepare-directories
+        ensure_deployment_storage_lock
         initialize_tls "$hostname_value"
         protect_deployment_files
         sync_local_firefox_tls_policy "$hostname_value" "$port_value" || true
@@ -2187,7 +2321,7 @@ case "$command_name" in
             invoke_ups_subcommand install-agent >/dev/null 2>&1 || true
         invoke_host_health_subcommand install --quiet >/dev/null 2>&1 || true
         fi
-        printf '\nOSCAR setup complete: https://%s:%s/sensorhub/admin\n' "$hostname_value" "$port_value"
+        printf '\nOSCAR setup complete: https://%s:%s/admin/\n' "$hostname_value" "$port_value"
         print_client_access_instructions
         ;;
     start)
@@ -2195,6 +2329,7 @@ case "$command_name" in
         assert_deployment_paths_safe
         mkdir -p "$script_dir/ups" "$script_dir/host-health" && chmod 0755 "$script_dir/ups" "$script_dir/host-health"
         ensure_host_ipc_directories
+        ensure_deployment_storage_lock
         allow_docker_desktop_bind_mount_access
         assert_deployment_volume_ownership
         assert_deployment_images_available
@@ -2220,6 +2355,7 @@ case "$command_name" in
         assert_deployment_paths_safe
         mkdir -p "$script_dir/ups" "$script_dir/host-health" && chmod 0755 "$script_dir/ups" "$script_dir/host-health"
         ensure_host_ipc_directories
+        ensure_deployment_storage_lock
         allow_docker_desktop_bind_mount_access
         assert_deployment_volume_ownership
         assert_deployment_images_available
@@ -2241,7 +2377,7 @@ case "$command_name" in
         if configured; then
             local_hostname=$(awk -F= '$1 == "OSCAR_HOSTNAME" { print substr($0, index($0, "=") + 1); exit }' "$script_dir/.env")
             local_port=$(awk -F= '$1 == "OSCAR_HTTPS_PORT" { print substr($0, index($0, "=") + 1); exit }' "$script_dir/.env")
-            printf 'OSCAR URL: https://%s:%s/sensorhub/admin\n' "${local_hostname:-oscar.local}" "${local_port:-443}"
+            printf 'OSCAR URL: https://%s:%s/admin/\n' "${local_hostname:-oscar.local}" "${local_port:-443}"
             invoke_remote_access_subcommand status || true
             invoke_rpm_proxy_subcommand status || true
             invoke_ups_subcommand status || true
@@ -2258,6 +2394,9 @@ case "$command_name" in
         ;;
     support-bundle)
         export_host_support_bundle
+        ;;
+    site-reference)
+        export_site_reference
         ;;
     refresh-tls)
         require_admin
@@ -2432,6 +2571,7 @@ case "$command_name" in
         fi
         mkdir -p "$script_dir/ups" "$script_dir/host-health" && chmod 0755 "$script_dir/ups" "$script_dir/host-health"
         ensure_host_ipc_directories
+        ensure_deployment_storage_lock
         allow_docker_desktop_bind_mount_access
         protect_deployment_files
         sync_local_firefox_tls_policy "$(get_env_value OSCAR_HOSTNAME)" "$(get_env_value OSCAR_HTTPS_PORT)" || true
@@ -2498,6 +2638,7 @@ case "$command_name" in
             done
         fi
         bash "$script_dir/oscar-storage.sh" prepare-directories
+        ensure_deployment_storage_lock
         # The storage command keeps its deployment-scoped lock across the
         # ordered stop, PostgreSQL major-version upgrade (when needed), and
         # force-recreated restart. Persistent named volumes are retained throughout.
