@@ -62,11 +62,12 @@ The lane needs no occupancy process and no cameras: the phone sends its alarms a
 Give each phone its own account with only the `mobile-ingest` role, so a lost phone can post to
 its lane and nothing else (not the Connected Systems API, other buckets or other lanes).
 
-The viewer's Users page offers only the admin, operator and viewer roles. Before OSCAR 4.5 this
-account was made in the SensorHub admin console (Security → **Users**: the phone's name, a password
-of 14 or more characters, the role `mobile-ingest`); 4.5 retired that console. Accounts made before
-the upgrade carry over. Until the Users page can make one, add a new phone account to the security
-realm in `config.json`. Then add the name to the lane's **Allowed Users**.
+On the viewer's Users page, **Add User** with the phone's name and the role **OSCAR-MIKE Phone
+Upload** (`mobile-ingest`). Let it generate a password or give one of 14 or more characters. The
+account gets no operational views, no web sign-in invite, and is never asked to change its
+password (the phone could not, and Basic sign-in is refused while a change is pending). The node's
+security realm must define the `mobile-ingest` role (`dist/config/standard/config.json` does);
+without it the Users page says so. Then add the name to the lane's **Allowed Users**.
 
 On the phone, enter the node's address, the lane key, this user and its password, and use **Test
 connection**. The phone sends Basic credentials until the node sets an `OSCAR_SESSION` cookie,
