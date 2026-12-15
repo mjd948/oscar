@@ -61,11 +61,11 @@ is `ornl-main`. Tags and old commit messages keep the old name. "ORNL's `main`" 
 
 | Fork-first branch | Repo | What it does | Upstream |
 |---|---|---|---|
-| `fix/rs350-summary-card-counts` | oscar-viewer | RS-350 gamma/neutron counts on the mobile summary card (rebased on ORNL 4.0 main 2026-11-29) | not yet offered |
-| `feat/phone-detector` | osh-oakridge-modules, oscar-viewer, oscar | OSCAR-MIKE phones as mobile lanes: push endpoint, phone driver, walker map, node config, phone mock, guide and the app contract fixtures (on ORNL main 2026-11-30). Rollin's copy is `feat/phone-detector-4.0`, not merged yet | not yet offered |
+| `fix/rs350-summary-card-counts` | oscar-viewer | RS-350 gamma/neutron counts on the mobile summary card (rebased on ORNL 4.0 main 2026-11-29) | in ORNL by 4.5.5 (viewer equals ORNL); branch can be retired |
+| `feat/phone-detector` | osh-oakridge-modules, oscar-viewer, oscar | OSCAR-MIKE phones as mobile lanes: push endpoint, phone driver, walker map, node config, phone mock, guide and the app contract fixtures (on ORNL main 2026-11-30). | merged by ORNL (oscar #290, modules #167/#168, viewer #161) and hardened in 4.5.4–4.5.6; main took ORNL's version on 2026-12-15, branches can be retired |
 
-Also carried, test-only: `SharedReceiveDataTest.java` (modules, D5 EOF handling), and the
-mobile-lane case in `DashboardLaneHealth.cy.tsx` (viewer).
+Also carried, test-only: `SharedReceiveDataTest.java` (modules, D5 EOF handling). The viewer carries
+nothing of its own (its mobile-lane test case is in ORNL now).
 
 ## OSCAR-MIKE contract (keep the server and the phone app in step)
 
