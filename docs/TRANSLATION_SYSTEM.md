@@ -640,9 +640,6 @@ include/osh-oakridge-modules/sensors/zwave/sensorhub-zwave-comms/
 include/osh-oakridge-modules/sensors/sensorhub-utils-rad/
   src/main/resources/org/sensorhub/impl/utils/rad/dailyfile/i18n/ConfigMessages.properties
 
-include/osh-oakridge-modules/processing/sensorhub-process-occupancy/
-  src/main/resources/com/botts/impl/process/occupancy/i18n/ConfigMessages.properties
-
 include/osh-oakridge-modules/processing/sensorhub-process-rs350-occupancy/
   src/main/resources/com/botts/impl/process/rs350/occupancy/i18n/ConfigMessages.properties
 
@@ -667,7 +664,7 @@ Each of these sensor/system package directories also currently has `README.md`, 
 ### 7.4 OSCAR custom-form catalog
 
 ```text
-include/osh-oakridge-modules/tools/sensorhub-webui-oscar/
+web/oscar-viewer/src/app/_components/admin/
   src/main/resources/com/botts/ui/oscar/forms/i18n/ConfigMessages.properties
 ```
 
@@ -848,7 +845,7 @@ Do not rely only on a translation being different from English. Brand names, acr
 From the repository root:
 
 ```sh
-./gradlew :osh-core:sensorhub-webui-core:test :sensorhub-webui-oscar:test
+./gradlew :osh-core:sensorhub-webui-core:test
 git diff --check
 git -C include/osh-core diff --check
 git -C include/osh-oakridge-modules diff --check
@@ -953,7 +950,7 @@ Current localization tests are:
 ```text
 include/osh-core/sensorhub-webui-core/src/test/java/org/sensorhub/ui/AdminI18nTest.java
 include/osh-core/sensorhub-webui-core/src/test/java/org/sensorhub/ui/ReadmePanelTest.java
-include/osh-oakridge-modules/tools/sensorhub-webui-oscar/src/test/java/
+include/osh-oakridge-modules/services/sensorhub-service-oscar/src/test/java/com/botts/impl/service/oscar/admin/
   com/botts/ui/oscar/forms/LaneConfigI18nTest.java
   com/botts/ui/oscar/forms/OakridgeSensorI18nTest.java
 ```
@@ -1131,7 +1128,7 @@ include/osh-core/sensorhub-webui-core/src/main/java/org/sensorhub/ui/ModuleTypeS
 include/osh-core/sensorhub-webui-core/src/main/java/org/sensorhub/ui/ReadmePanel.java
 include/osh-core/sensorhub-webui-core/src/main/java/org/sensorhub/ui/data/BaseProperty.java
 
-include/osh-oakridge-modules/tools/sensorhub-webui-oscar/src/main/java/
+web/oscar-viewer/src/app/_components/admin/src/main/java/
   com/botts/ui/oscar/forms/LaneConfigForm.java
   com/botts/ui/oscar/forms/SiteDiagramForm.java
   com/botts/ui/oscar/forms/OSCARServiceForm.java

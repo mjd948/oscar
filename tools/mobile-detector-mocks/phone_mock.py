@@ -21,7 +21,7 @@ The run repeats a timeline of --cycle seconds: walking with fixes, an alarm from
 keep coming without a fix (the viewer's "Position as of" case).
 
 Stdlib only. Usage:
-    python3 -I phone_mock.py --url https://localhost --lane PHONE1 --user scratch-phone \\
+    python3 -I phone_mock.py --url https://localhost --lane PHONE1 --user phone-1 \\
         --password-file phone-pw.txt --insecure [--mode d3s|pager] [--n42 alarm.n42] [--config cfg.json]
 The password can also come from PHONE_PASSWORD. Config file (JSON) overrides DEFAULT_CONFIG keys.
 """
@@ -393,7 +393,7 @@ def main(argv=None):
     ap.add_argument("--url", default=os.environ.get("PHONE_URL", "https://localhost"),
                     help="the node's address (default $PHONE_URL or https://localhost)")
     ap.add_argument("--lane", default=os.environ.get("PHONE_LANE", "PHONE1"), help="the phone lane's uniqueID")
-    ap.add_argument("--user", default=os.environ.get("PHONE_USER", "scratch-phone"))
+    ap.add_argument("--user", default=os.environ.get("PHONE_USER", "phone-1"))
     ap.add_argument("--password-file")
     ap.add_argument("--insecure", action="store_true", help="accept the node's self-signed certificate")
     ap.add_argument("--cacert", help="CA file to trust instead")
