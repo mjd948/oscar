@@ -1,6 +1,68 @@
 # OSCAR Change Log
 All notable changes to this project will be documented in this file. 
 
+## 4.5.8 — 2026-12-15
+
+**OSCAR 4.5.8** is a backend hardening, operational hygiene, and dependency-maintenance release across `ORNL/osh-core`, `ORNL/osh-addons`, `ORNL/osh-oakridge-modules`, and `ORNL/oscar`: aligns ConSys, Bucket, and File Server request logging with `OWSServlet` (`org.vast.ows.trustProxyHeaders` proxy gating, CR/LF/control-character sanitization, and sensitive query-parameter redaction); enforces a length bound on UCUM unit expressions; invokes `EmlRuntimeRegistry` status listeners outside `installLock`; redacts unexpected HTTP 500 error details in `TrainingSandboxServlet`; guards Rapiscan `SetupNeutronConfig`/`SetupNeutronOutput` parsing against malformed or non-finite frames; adds a per-user sliding-window rate limit to diagnostic support bundle downloads; rejects Unicode BiDi format characters in host-admin hold reasons; clears stale `AspectStateManager` parsed state on malformed frames; upgrades `org.bytedeco:ffmpeg-platform` to `8.1.2-1.5.14` (updating `VideoTranscoder` and `FFMpegDecoder` for FFmpeg 8 API compatibility), `com.ghgande:j2mod` to `3.4.0`, and `sensorhub-process-ocr` JUnit dependencies to `6.1.3`; and adds Gradle ecosystem coverage to `.github/dependabot.yml`.
+
+### Fixed & Improved
+
+- **ConSys Servlet Logging & UCUM Expression Bounds (`ORNL/osh-core#25`):**
+  - Updated `RestApiServlet` (`logRequestInfo`, `logClientDisconnect`, and async timeout logging) to honor `X-Forwarded-For` only when `org.vast.ows.trustProxyHeaders=true`, sanitize control characters before logging, and redact sensitive query parameters (`password`, `token`, `api_key`, `secret`, `sig`, etc.).
+  - Enforced a 512-character maximum length and null guard in `UnitParserUCUM.decodeUnit()` with bounded invalid-expression error summaries.
+- **File Server Request Logging & FFmpeg 8 Upgrade (`ORNL/osh-addons#50`):**
+  - Updated `FileHandler.logRequestInfo()` with matching `org.vast.ows.trustProxyHeaders` gating, control-character sanitization, and sensitive query-parameter redaction.
+  - Upgraded `org.bytedeco:ffmpeg-platform` from `7.1.1-1.5.12` to `8.1.2-1.5.14` in `sensorhub-driver-ffmpeg` and `sensorhub-process-ffmpeg`, and removed deprecated FFmpeg `av_init_packet()` and `avcodec_close()` calls in `VideoTranscoder` and `FFMpegDecoder` (`av_packet_alloc()` initializes packets and `avcodec_free_context()` closes and frees contexts directly).
+- **Bucket Logging, EML Registry Locking, Rapiscan SN Parsing, Diagnostics Hygiene & Dependency Upgrades (`ORNL/osh-oakridge-modules#177`):**
+  - Hardened `BucketServlet.logRequestInfo()` with `org.vast.ows.trustProxyHeaders` gating, control-character stripping, and query-parameter redaction.
+  - Moved `EmlRuntimeRegistry.notifyListeners()` outside `synchronized (installLock)` across `installFromArchive()`, `installInMemoryAlgorithm()`, and `unload()`.
+  - Replaced raw exception text on unexpected HTTP 500 responses in `TrainingSandboxServlet` with generic client-safe messages while logging full stack traces server-side, and sanitized logged client IPs.
+  - Added null, `NumberFormatException`, and `Double.isFinite`/`Float.isFinite` guards to `SetupNeutronConfig` and `SetupNeutronOutput`.
+  - Added a bounded per-user sliding-window rate limit (12 requests/minute, HTTP 429 with `Retry-After: 60`) in `SupportBundleHandler`.
+  - Rejected Unicode Format (`Cf`/BiDi override) characters in `HostAdminBridge` archive-hold reasons and cleared `AspectStateManager.dailyParsed` at entry to `parseDailyFile()`.
+  - Upgraded `org.bytedeco:ffmpeg-platform` to `8.1.2-1.5.14` (`sensorhub-service-oscar`, `sensorhub-process-ocr`), `com.ghgande:j2mod` to `3.4.0` (`sensorhub-driver-aspect`), and JUnit Jupiter/Platform test dependencies to `6.1.3` (`sensorhub-process-ocr`).
+- **Automated Gradle Dependency Monitoring (`ORNL/oscar#299`):**
+  - Added the `gradle` package ecosystem (`weekly`) to `.github/dependabot.yml`.
+
+## 4.5.7 — 2026-12-15
+
+**OSCAR 4.5.7** redesigns the global top alarm banner across all OSCAR Viewer routes into a post-occupancy, non-downgraded multi-pill Event Details bar with a persisted Settings toggle, refreshes all 11 localized Operator Manuals and Viewer Help / What's New copy, and hardens macOS Lima VM disk management by binding `/var/lib/containerd` onto the dedicated `oscar-data` `ext4` disk and pruning stale BuildKit cache during `compact` and high-usage upgrades.
+
+### Added & Improved
+
+- **Post-Occupancy Multi-Pill Global Alarm Banner & Settings Toggle (`ORNL/oscar-viewer`):**
+  - Updated `GlobalActiveAlarmBanner` and `useGlobalAlarmStreamMonitor` so the top banner and fixed-lane alarm audio fire only after a completed occupancy event arrives with a Gamma or Neutron alarm that was not downgraded by EML (`Code 9999`) or extended occupancy (`Code 9998`), while keeping live Dashboard lane highlights and OSCAR-MIKE live phone audio active.
+  - Replaced the single-lane mid-transit `Watch Live` jump with temporary individual clickable `<Lane> · <Type>` pills for simultaneous alarms, sorted Neutron-first, routing directly to `/event-details` (removing only the opened pill), pausing the 30-second expiry timer on hover or focus, capping visible pills at 5 with `+N more in Event Log` overflow, and supporting per-pill (`×`) or **Dismiss all**.
+  - Added a persisted **Alarm banner** switch (default ON) in Navbar Settings right alongside Desktop Notifications and Alarm Volume, with full 11-language translation parity across `ui.json` and refreshed Operator Quick Guide & What's New entries across all 11 `help.json` packs.
+- **macOS Lima `/var/lib/containerd` Storage & BuildKit Cache Safeguard (`dist/release/oscar-macos-vm.sh`, `tools/test-macos-vm.sh`, `docs/MACOS_DEPLOYMENT_GUIDE.md`):**
+  - Extended `/usr/local/libexec/oscar-docker-storage-mount.sh`, `oscar-vm-boot.service`, and Lima readiness probes to bind-mount both `/srv/oscar/docker -> /var/lib/docker` and `/srv/oscar/containerd -> /var/lib/containerd` onto the dedicated `oscar-data` `ext4` disk with a fail-closed `containerd.service.d/require-oscar-data.conf` drop-in so BuildKit/containerd caches never exhaust the 30 GiB VM root disk.
+  - Added root disk + `containerd` placement diagnostics to `oscar.sh macos check`, automatic `docker builder prune -af` before `fstrim` in `oscar.sh macos compact`, and automatic high-water (`>= 75%` rootfs) BuildKit cache pruning before `oscar.sh upgrade` on existing Lima VMs.
+- **11-Language Operator Manual Sync (`ORNL/osh-oakridge-modules`):**
+  - Updated the Global Active Alarm Banner documentation and version metadata across all 11 localized Operator Manuals (`en`, `es`, `fr`, `el`, `zh`, `hi`, `ar`, `bn`, `pt`, `ru`, `ur`).
+
+## 4.5.6 — 2026-12-15
+
+**OSCAR 4.5.6** is a maintenance and operational polish release across `ORNL/osh-core`, `ORNL/osh-oakridge-modules`, `ORNL/oscar-viewer`, `ORNL/oscar-federation-hub`, `ORNL/oscar-video-guides`, and `ORNL/oscar`: closes remaining ConSys datastore stream handles deterministically; aligns Settings Audit Log category filters and propagates recursive locking across server-locked configuration containers; enforces pre-apply validation on module creation and read-only inheritance in schema reflection; bounds TAR extension metadata entries and malformed PAX records; removes retired lanes from live custom-dashboard controls while preserving retired-lane views in historical reports and vehicle search; adds a dedicated `/lane-view` layout for OSCAR-MIKE phone detectors with deterministic N42 attachment and restart-safe daily occupancy counters; and aligns Federation Hub mobile-ingest CLI examples across all manuals, guides, and captions.
+
+### Fixed & Improved
+
+- **ConSys Datastore Stream Lifecycle (`ORNL/osh-core#24`):**
+  - Wrapped remaining datastore `selectEntries` / `select` calls in `FeatureUtils`, `CommandBindingJson`, and `ConSysApiClientModule` in `try-with-resources`, attached `.onClose(resultStream::close)` in `FeatureUtils.keepOnlyClosestToNow`, and added `.withLimit(1)` to `ConSysApiClientModule.startStream` latest-observation lookups.
+- **Admin Validation, Schema Reflection, Archive Bounds & Phone Detector Lifecycle (`ORNL/osh-oakridge-modules`):**
+  - Added canonical category alias normalization (`users`→`user`, `extensions`→`extension`, `system_update`→`update`, `federation`→`token`) to `OscarSettingsAuditLog.query(...)`.
+  - Enforced a 1 MiB limit (`MAX_TAR_METADATA_BYTES`) on TAR `'L'`, `'x'`, and `'g'` metadata blocks in `EmlArchiveExtractor` (`listTarEntryNames` and `extractTar`) and guarded `parsePaxPath` against short malformed PAX record lengths.
+  - Checked both owner and declaring configuration classes in `AdminConfigSchemaReflector` so inherited locked infrastructure fields (such as `BucketServiceConfig.endPoint` and `security`) are emitted read-only, and invoked `validateModuleConfigBeforeApply` during `AdminModuleService.createModule(...)`.
+  - Returned an explicit boolean from `WebIdAnalyzer.publishLocalN42Report` and extracted `analyzeWithoutLocalPublish` so `MobileIngestHandler` records N42 attachment deterministically without `getLatestRecord()` races; made `PhonePushSensor.allowsUser` case-insensitive and seeded today's UTC daily occupancy counter across restarts without querying cold Parquet archives.
+  - Added a 25,000-tick `RapiscanInputBoundsTest` regression verifying the bounded 5-tick foreground sliding window in `gammaScanRunningSumBatch`.
+- **Admin UI, Retired-Lane Scoping, Historical Reports & OSCAR-MIKE Phone Lane View (`ORNL/oscar-viewer`):**
+  - Aligned `AdminAuditLogPanel` category dropdown values with canonical backend categories (`user`, `token`, `security`, `extension`, `sop`, `update`, etc.).
+  - Propagated `parentDisabled` recursively through `object` and `array` fields in `SchemaDrivenConfigForm` with `(Server-locked)` legends and disabled Add/Remove controls for locked infrastructure containers.
+  - Filtered retired lanes (`isRetired: true`) out of live custom-dashboard controls (`useResolvedLane`, `LaneSourceField`, `PageToolbar`, and default `LaneSelectionField`) while preserving retired lanes in historical widgets (`EventTableConfigForm`, `AlarmStatsConfigForm`).
+  - Added `includeRetired` with separate promise caching to `Node.fetchOperationalViewCatalog`, enabled it in the Report Generator (`/report`) and Vehicle Search scoped-view fallback, and fixed `VehicleSearch` to resolve `laneUids` from `catalog.views.get(activeViewKey)`.
+  - Added `isPhoneDetectorLane`, phone telemetry subscriptions in `MobileDetectorSummaryCard`, and `PhoneDetectorLaneView` on `/lane-view` without fixed-portal camera placeholders, fault tables, or portal long-term health panels.
+- **Documentation & Caption CLI Alignment (`ORNL/oscar`, `ORNL/osh-oakridge-modules`, `ORNL/oscar-federation-hub#25`, `ORNL/oscar-video-guides#31`):**
+  - Standardized Federation Hub mobile-ingest CLI examples (`--mobile-ingest` and `mobile-ingest on <site-slug>`) across `DEPLOYMENT.md`, `VIDEO_GUIDES.md`, `OSCAR_NODE_SETUP.md`, all 11 localized Operator Manuals, and Guides `#35` and `#43` (`README.md`, `index.html`, 44 caption files, and embedded `mov_text` subtitle tracks).
+
 ## 4.5.5 — 2026-12-14
 
 **OSCAR 4.5.5** introduces GitHub-style **Caution Notices**, red-bordered **Danger Zone** guardrails, and **Server-Locked Infrastructure Field** indicators across `/admin`, `/users`, and Host Admin; adds a zero-overhead, bounded append-only JSONL **Settings Audit Log** (with redacted field diffs, `/admin?tab=auditLog` viewer, JSON/CSV export, and Support Bundle inclusion); adds automatic **Retired-Lane Live Map Hiding** (removing deleted lanes from `/map`, Dashboard, and Status of Health immediately while preserving 100% of historical Event Log, alarm, N42, and report records); and completes a comprehensive 11-language documentation, localization, operator manual, training coach, screenshot, and 44-video-guide refresh across all repositories.
