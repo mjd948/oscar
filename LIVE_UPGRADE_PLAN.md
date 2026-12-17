@@ -1543,3 +1543,61 @@ cd /opt/oscar/oscar-4.5.0-mjd948.1 && bash oscar.sh start
 Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.5.0-mjd948.1 dir
 and run `systemctl daemon-reload`. While Patrol 1's site port is down, a start can be slow if it hangs again rather
 than refusing; then wait for healthy and run `oscar.sh start` a second time.
+
+## Update to 4.5.12 (ORNL merge, nightly job): live deployment (2026-12-17)
+The live build before this was `/opt/oscar/oscar-4.5.8-mjd948.2` (tag `v4.5.8-mjd948.2`); `main` contains it in every
+repo. ORNL 4.5.12 (Gelato; 4.5.9–4.5.11 come with it): viewer moved to Material UI v9 (4.5.9); Parquet compaction lock
+escalation, live multi-operator Wallboard sync and media-retention resilience (4.5.11); fail-soft Ubuntu 26.04/24.04
+Autoinstall USB with a macOS creator, a 2-tier Local Site Root CA for self-signed TLS, an Event Details
+`Video | Pictures` toggle, storage-maintenance health telemetry (`/health`, `/sensorhub/oscar/diagnostics/storage-maintenance`,
+support bundles), bounded compaction catch-up with disk-headroom guards and APT mirror failover (4.5.12). No database
+DDL changes; no `.env` keys changed except `OSCAR_VERSION`.
+
+- **Pins:** parent `nightly/v4.5.12` `dcb7e5c` (merge of `v4.5.12`; only the modules/viewer submodule pointers
+  conflicted). `git merge` (git 2.47.3) aborted with "Could not read 83ae5d59… (repository corrupt)": it looked up a
+  viewer commit inside the modules repo. The merge was recorded from `git merge-tree --write-tree main v4.5.12`
+  (`95e0a7ed`) plus the five submodule pointers, with parents `main` and `v4.5.12`. osh-core `1a6b56b7` unchanged (its
+  tree already equals ORNL's pin `f4ff3baf`), modules `d2a5827f` (merge of ORNL `9d1ba3ae`, clean), viewer `e0674f99`
+  (merge of ORNL `8e59bc9a`, clean), osh-addons `31741f96` and video-guides `27363b1` = ORNL's pins. No silent loss:
+  the fork diff left is the D5 `SharedReceiveDataTest` (modules) and our parent tools, the same as before the merge.
+- **Release:** `oscar-4.5.12-mjd948.1.zip`, SHA-256 `675dd8a4202c7a67…`.
+- **Checks:** viewer lint/tsc, 637/637 component tests, build; phone contract check OK (7 tests); release metadata +
+  4 node tests; gradle modules/osh-core/RS-350/PostGIS 819 (15 skipped) with the same 10 known failures as 4.5.8
+  (root-only `HostAdminBridgeAndServletTest > rejectsOversizedFilesAndCleansUpSecretsOnWriteFailure`, 7 root-only
+  PostGIS, knock-ons `backgroundOperation…` and `readSessionPool…`, which pass alone). The tested source of those
+  modules is byte-identical to ORNL v4.5.12 (osh-core and osh-addons trees equal ORNL's pins, modules differs only by
+  the extra D5 test), so they are ORNL's. PostGIS tiered 108/108 (on `oscar-postgis:4.5.8`).
+- **Patrol 1 is gone from live:** an admin deleted it in the console on 2026-12-16 11:50:47 UTC ("Deleted module
+  Patrol 1"), after the 4.5.8 run ended. Rehearsal and gate therefore ran acceptance with `MOBILE=""`.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.5.8-mjd948.2 (live's own zip) | acceptance passes (4 portal lanes with video) | |
+| stop, snapshot, `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` | healthy on 4.5.12; disk peak 64.6 % (viewer `node_modules`/`.next` removed first) | 6 s + 1 s (111 MB) + 191 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass (routes 30/30); storage-maintenance endpoint `OK` | |
+| `/admin` (`admin-phone-check.mjs`, `SAVE=1`) | phone lane Edit shows Allowed Users / Silence Timeout, no host/port; save succeeds | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded | |
+| rollback: stop, restore, start 4.5.8-mjd948.2 | healthy, new occupancies, 0 ERROR, 0 "mutable and immutable" | 6 s + 0 s + 60 s |
+
+**Live:** `/opt/oscar/oscar-4.5.12-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/`secrets/`/
+`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled, `OSCAR_GUI_UPDATE=disabled`,
+`OSCAR_KEEP_PRIOR_RELEASES=1` kept). New version, so no re-tagging. Images pre-built beside live. `config.json` saved
+to `/opt/oscar/snapshots/config.json.pre-v4.5.12-mjd948.1`. Site RS-350/D5 ports refused at once (2 ms) beforehand.
+Outage 08:34:58–08:36:31 UTC (93 s): `oscar.sh stop` 5 s, snapshot `/opt/oscar/snapshots/pre-v4.5.12-mjd948.1` 16 s
+(1.1 GB), `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` 72 s. The upgrade re-pointed all five units (host-admin agent,
+host-health, sandbox agent, usb-backup agent and status) itself; disk peak 63.5 %.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before (4 portal
+lanes online with video); `check-event-log-paging`, `check-gateway-routes` 30/30 and `archive verify` pass;
+0 ERROR lines, 0 "mutable and immutable"; `config.json` identical to the pre-upgrade copy (16 modules).
+
+**Rollback** (only together with the snapshot; anything recorded on 4.5.12 since 08:36 is lost):
+```bash
+cd /opt/oscar/oscar-4.5.12-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.5.12-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.5.8-mjd948.2 && bash oscar.sh start
+```
+Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.5.8-mjd948.2 dir
+and run `systemctl daemon-reload`.
