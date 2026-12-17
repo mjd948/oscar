@@ -1,6 +1,86 @@
 # OSCAR Change Log
 All notable changes to this project will be documented in this file. 
 
+## 4.5.12 — 2026-12-16
+
+**OSCAR 4.5.12** overhauls the Bare-Metal Ubuntu 26.04 / 24.04 LTS Autoinstall USB installer with fail-soft standalone `CIDATA` staging, `exFAT` `OSCAR_MEDIA`, unified UEFI Secure Boot GPT partitioning, GNOME Desktop launcher auto-trust, and `verify-bundle.sh` post-`init` runtime parity (`ORNL/oscar#308`), adds an accessible exclusive `Video | Pictures` event media toggle on Event Details (`ORNL/oscar-viewer#175`), exposes live background storage-maintenance health telemetry across `/health`, `/sensorhub/oscar/diagnostics/storage-maintenance`, and Support Bundles (`ORNL/osh-addons#52`, `ORNL/osh-oakridge-modules#181`, `ORNL/oscar-viewer#175`), bounds Parquet V2 compaction catch-up with disk headroom guards (`ORNL/osh-addons#52`), hardens offline Ubuntu bundle APT builds with mirror failover (`ORNL/oscar#308`), and adds 2-context cross-workstation Wallboard synchronization checks (`ORNL/oscar-regression#134`, `#135`).
+
+### Added & Improved
+
+- **Ubuntu 26.04 / 24.04 LTS Fail-Soft Bare-Metal Autoinstall USB Overhaul, Native macOS Creator, 2-Tier Local Root CA TLS & `verify-bundle` Parity (`ORNL/oscar#308`):**
+  - Replaced fragile inline YAML/Python extraction inside Subiquity `late-commands` with standalone `CIDATA` helpers (`dist/release/ubuntu/autoinstall/stage-oscar.sh`, `oscar-unpack-bundle.py`, and `oscar-wizard`), guarded deferred-user `late-commands` actions across both Server and Desktop profiles so Subiquity never aborts when user creation is deferred to first boot, and deferred SHA-256 verification and two-pass Zip-Slip-safe extraction to `/usr/local/bin/oscar-wizard`.
+  - Added native **macOS (`Darwin`)** support to `dist/release/ubuntu/create-autoinstall-usb.sh` (stock `/bin/bash 3.2` compatible, zero third-party tools via `diskutil`/`hdiutil`/Python SHA-512 crypt), unifying Linux, macOS, and Windows (`create-autoinstall-usb.ps1`) builders onto the 3-partition UEFI Secure Boot GPT layout (`UBUNTU_LIVE` FAT32 with patched `grub.cfg` supporting Ubuntu 26.04 Desktop `--- quiet splash`, `CIDATA` FAT32, and `OSCAR_MEDIA` `exFAT` with dirty-NTFS fallback).
+  - Upgraded OSCAR self-signed TLS generation (`oscar-setup.sh` and `oscar-setup.ps1`) to a standards-compliant RFC 5280 2-tier **Local Site Root CA** (`tls/local-ca.crt` `CA:TRUE,pathlen:0`, host-only `0600` `tls/local-ca.key`) signing strict end-entity leaf certificates (`tls/server.crt` `CA:FALSE`, `serverAuth`)—eliminating Mozilla `MOZILLA_PKIX_ERROR_CA_CERT_USED_AS_END_ENTITY` warnings in Ubuntu Desktop Snap Firefox on both `:443` and `:8444` Sandbox, syncing `tls/local-ca.crt` into `/usr/local/share/ca-certificates/oscar-local.crt` and `/etc/firefox/policies/policies.json`, and preserving `tls/local-ca.{crt,key}` across `refresh-tls`, encrypted backups, and restores (`oscar-storage.{sh,ps1}`, `oscar-usb-backup*.{sh,ps1}`, `validate-storage-archive.sh`).
+  - Updated `tools/offline/build-ubuntu-offline-bundle.sh` to bundle `openssh-client` alongside `openssh-server`/`openssh-sftp-server` plus `curl` for Ubuntu 26.04 Desktop Minimal air-gapped dependency closure, and updated `dist/release/verify-bundle.{sh,ps1}` to allow post-`init` `tls/local-ca.{crt,key}`, `host-health/`, and `host-ipc/` runtime paths on disk while rejecting them inside `SHA256SUMS`.
+  - Added reproducible end-to-end deployment and multi-detector certification scripts (`tools/test-autoinstall-kvm-e2e.sh`, `tools/test-macos-day0-provision.sh`, `tools/test-windows-autoinstall-usb-e2e.ps1`, `tools/test-windows-day0-deployment.ps1`, `tools/mobile-detector-mocks/aspect_mock.py`, `tools/test-alt-detectors-and-rpm-proxy-e2e.sh`, and parallel orchestrator `tools/certify-release-all-deployment-paths.sh`).
+
+- **Event Media `Video | Pictures` Toggle (`ORNL/oscar-viewer#175`):**
+  - When both a rollback `.mp4` video clip and retained 5-frame JPEG snapshots exist on Event Details, `RetainedEventMedia` renders a compact exclusive `Video | Pictures` toggle defaulting to **Video** and defers JPEG frame fetches until the operator switches to **Pictures** (saving vertical viewport space and eliminating unneeded image downloads during active review).
+  - Once the rollback video clip expires, the toggle hides automatically and Event Details shows **Pictures** directly.
+- **Background Storage Maintenance Health Telemetry & Alerts (`ORNL/osh-addons#52`, `ORNL/osh-oakridge-modules#181`, `ORNL/oscar-viewer#175`):**
+  - Added lock-free in-memory `CompactionHealthSnapshot` in `ArchiveCompactionManager` and `StorageMaintenanceHealthInspector` tracking consecutive failures, last failure timestamp/message, pending uncompacted generation backlog, self-healed duplicate maintenance shards, and disk-headroom deferrals across Parquet compaction, `VideoRetention`, and `StoragePressureRetention`.
+  - Exposed read-only `GET /sensorhub/oscar/diagnostics/storage-maintenance`, nested `storageMaintenance` inside `/sensorhub/oscar/diagnostics/subsystems`, `backend/storage-maintenance.json` inside Support Bundles, and a live `StorageMaintenanceHealthCard` + top-level warning banner on `/health` across all 11 supported languages.
+- **Bounded Parquet Compaction Catch-Up & Disk Headroom Guards (`ORNL/osh-addons#52`):**
+  - Capped per-cycle compaction work (`512` source files / `512 MiB` default per cycle) and added archive + scratch filesystem headroom verification (`max(256 MiB, 2× input bytes)` capped at `2 GiB`) before `compactUtcDay()`, `consolidateOrDefragMonthly()`, and `executeCompactionJob()` so backlog catch-up after an outage cannot spike disk I/O or fill a near-full volume.
+- **Offline Ubuntu Bundle APT Retry & Mirror Failover (`ORNL/oscar`):**
+  - Hardened `tools/offline/build-ubuntu-offline-bundle.sh` and `.github/workflows/release.yml` with `Acquire::Retries=3`, `Acquire::http::Pipeline-Depth=0`, `Acquire::http::No-Cache=true`, `Acquire::By-Hash=yes`, and automatic Ubuntu mirror failover across `archive.ubuntu.com`, `us.archive.ubuntu.com`, `azure.archive.ubuntu.com`, and `mirrors.edge.kernel.org`.
+- **Cross-Workstation Wallboard Sync & Media Toggle Regression Coverage (`ORNL/oscar-regression#134`):**
+  - Added isolated 2-context cross-workstation live Wallboard removal verification in `rpm-and-adjudication.ts` and `eml-and-ocr.ts`, plus `retained-media-view-toggle` verification in `storage.ts`.
+  - Updated `oscar-viewer` `vite` devDependency to `^8.4.4` (`0` npm audit advisories) and synchronized all 11 localized Operator Manuals, in-app Quick Guides, `WhatsNewCatalog`, and release metadata to `4.5.12` with zero PostgreSQL DDL breaking changes (`4.0.0+` / `4.5.11` -> `4.5.12` seamless in-place upgrade).
+
+## 4.5.11 — 2026-12-16
+
+**OSCAR 4.5.11** fixes three multi-platform 10-year operational stability bugs across Ubuntu Server, Windows 11, and macOS: prevents PostgreSQL `max_locks_per_transaction` shared-memory exhaustion during Parquet V2 compaction swaps (`ORNL/osh-addons#51`), adds real-time cross-workstation and EML auto-adjudication synchronization for never-reloaded Dashboards, Wallboards, and the Global Active Alarm Banner (`ORNL/osh-oakridge-modules#180`, `ORNL/oscar-viewer#173`), and hardens retained-media hold deserialization, duplicate maintenance shard self-healing, and storage-pressure cleanup isolation.
+
+### Fixed & Improved
+
+- **Parquet V2 Compaction Lock Escalation (`ORNL/osh-addons#51`):**
+  - Removed redundant per-observation advisory locks inside `ArchiveCatalog.activateCompactionSwap()` after exclusive store-level `lockForActivation(connection)` is already held, preventing `PSQLException: ERROR: out of shared memory` on 10-year sites compacting `> 6,400` event locators.
+  - Added deadlock-free `OBSERVATION_LOCK_ESCALATION_THRESHOLD = 1024` in `ArchiveCatalog.lockForMutation(Connection, Collection<Long>)` so large mutation batches escalate directly to a single exclusive store lock before acquiring shared locks, backed by live PostgreSQL 19 integration testing (`12,000` IDs -> `1` advisory lock).
+- **Retained-Media Hold & Storage-Pressure Cleanup Resilience (`ORNL/osh-oakridge-modules#180`, `ORNL/oscar-viewer#173`):**
+  - Normalized legacy retained-media manifests with `hold.active == true` and `hold.placedAt == null` to `createdAt` in both `MediaManifest` and `RetainedMedia.ts`, eliminating recurring `NullPointerException: hold.placedAt` background loops.
+  - Updated `MediaSetStore` to self-heal duplicate maintenance shard files (`source_lifecycle`) instead of crashing with `Duplicate retained-media maintenance identity`, and preserved incomplete terminal deletions in `deferPressureEntry` while their manifest still exists on disk.
+  - Isolated per-media-set I/O errors in `StoragePressureRetention` early-prune and pressure/critical loops so a single unreadable or permission-mismatched media directory is deferred instead of head-of-line blocking cleanup of subsequent media sets, while still propagating `IOException` if a cycle makes zero progress.
+- **Zero-DB Real-Time Multi-Operator Wallboard & Alarm Banner Sync (`ORNL/osh-oakridge-modules#180`, `ORNL/oscar-viewer#173`):**
+  - Added a hub-level `AdjudicationControl` audit listener registry, bounded 256-entry `AdjudicationEventRevisionLog`, and `GET /sensorhub/oscar/diagnostics/adjudication-events?since=<rev>` (zero database queries, RBAC-gated to authenticated OSCAR users).
+  - Added visibility-aware `useAdjudicationSync` (4-second delta polling with silent 404/405/501 fallback for older peers) plus same-origin `BroadcastChannel` broadcasts across `EventTable`, `EventPreview`, `AdjudicationDetail`, `useEventTableBulkActions`, and `GlobalActiveAlarmBanner` so alarms cleared by another workstation, another tab, or EML / extended-occupancy rules vanish automatically without reloading.
+  - Updated `EventTable` real-time identity resolution to immediately remove EML-resolved rows from `alarmtable` and dismiss matching Global Active Alarm Banner pills.
+- **Endurance Harness & Documentation Sync (`ORNL/oscar-regression#132`, `ORNL/osh-oakridge-modules#180`, `ORNL/oscar`):**
+  - Updated `ui-endurance.ts` to reconcile active lanes against `/sensorhub/oscar/diagnostics/active-lanes` on partial-active historical sites (such as Windows with 6 active + 44 retired lanes), added a cross-client live Wallboard removal oracle, bounded observation-ID lookup retries, and aligned `/vehicle-search` candidate lookups with the Event Log 30-day UI window.
+  - Synchronized all 11 localized Operator Manuals, in-app Quick Guides, `WhatsNewCatalog`, `docs/STORAGE_INTERNALS.md`, and release metadata to `4.5.11` with zero PostgreSQL DDL breaking changes (`4.0.0+` / `4.5.10` -> `4.5.11` seamless in-place upgrade).
+
+## 4.5.10 — 2026-12-16
+
+**OSCAR 4.5.10** refreshes operator and installation media, aligns all 11 localized in-app Quick Guides and documentation image/version tags, hardens release-metadata validation against inline drift, and folds in the `tailscale/tailscale v1.106.5` tunnel binary and `gradle-wrapper 9.9.4` updates.
+
+### Updated & Improved
+
+- **Dependencies & Build Tooling (`ORNL/oscar#300`, `ORNL/oscar#301`):**
+  - Updated `docker.io/tailscale/tailscale` in `dist/release/docker/tunnel/Dockerfile` from `v1.106.4` to `v1.106.5`.
+  - Updated `gradle-wrapper` from `9.9.3` to `9.9.4` (`gradle-wrapper.properties`, `gradle-wrapper.jar`, `gradlew`, `gradlew.bat`).
+- **Refreshed Operator Screenshots & Workflow Video Guides (`ORNL/osh-oakridge-modules`, `ORNL/oscar-video-guides`):**
+  - Refreshed Operator Manual Screenshot `#55` (`55-bare-metal-autoinstall-usb-creator.png`) and NVENC Video Guide `#31` (`31-bare-metal-autoinstall-usb-creator.mp4` + 11-language captions) to showcase both `server` (headless) and `desktop` (standalone Ubuntu Desktop workstation with local `oscarop` browser user and automatic Firefox TLS trust) Autoinstall USB profiles alongside `4.5.10` archives.
+  - Refreshed Operator Manual Screenshot `#18` (`18-viewer-dashboard.png`) and NVENC Video Guide `#09` (`09-dashboard-monitoring-and-quick-adjudication.mp4` + 11-language captions) on Material UI `v9` showing the unified `/admin` navigation icon, post-occupancy multi-pill Global Alarm Banner, and Navbar Settings `Alarm banner` switch.
+  - Updated `ORNL/oscar-video-guides/README.md` and `index.html` to `OSCAR 4.5.10 (Gelato)` (`530` regression unit tests / `37` scenarios).
+- **11-Language In-App Help Sync, Setup Docs & Automated Drift Guards (`ORNL/oscar-viewer`, `ORNL/oscar`):**
+  - Updated `CURRENT_WHATS_NEW_RELEASE_ID` to `4.5.10` in `WhatsNewCatalog.ts` and synchronized all 11 `help.json` locale packs (`dialogTitle`, `whatsNew`, and Video Guide `#31` Server + Desktop profile summaries).
+  - Updated inline container image tags (`oscar:4.5.10`, `oscar-postgis:4.5.10`, `OSCAR_VERSION=4.5.10`) across `DEPLOYMENT.md`, `UBUNTU_FIELD_SETUP_GUIDE.md`, `TRAINING_SANDBOX_GUIDE.md`, `BACKUP_RESTORE.md`, and `VIDEO_GUIDES.md`, updated `docs/ARCHITECTURAL_ROADMAP.md`, `AGENTS.md`, and `tools/sync-project-board.mjs`, and extended `tools/update-version.js` and `tools/validate-release-metadata.js` to enforce inline image tags, pinned gateway `nginx-unprivileged` tags, and 11-language `help.json` dialog titles automatically.
+
+## 4.5.9 — 2026-12-16
+
+**OSCAR 4.5.9** modernizes the OSCAR Viewer frontend UI framework from Material UI `v5` and MUI X `v7` to Material UI `v9.6.0` and MUI X `v9.0.1` across `ORNL/oscar-viewer`, preserving all Neutron adjudication safety invariants, 50-lane responsiveness, Dark Mode parity, and 11-language LTR/RTL layouts while eliminating legacy `v5`/`v7` peer workarounds.
+
+### Added & Improved
+
+- **Material UI `v9` & MUI X `v9` Frontend Platform Upgrade (`ORNL/oscar-viewer#171`, superseding `#150`, `#152`, `#153`):**
+  - Upgraded `@mui/material`, `@mui/icons-material`, `@mui/system`, `@mui/lab`, `@mui/x-data-grid`, and `@mui/x-date-pickers` to `v9.6.0` / `v9.0.1` alongside `@mui/x-internals` `v9.0.1`. Reduced the Next.js webpack client chunk graph from `223` to `198` chunks with direct subpath icon imports across all 31 icon barrel files and hoisted static `sx` constants on 50-lane tables.
+  - Migrated all `DataGrid` selection models to MUI X `v9`'s `{ type: 'include' | 'exclude', ids: Set<GridRowId> }` API with `disableRowSelectionExcludeModel` and a defensive `resolveVisibleSelectionKeys()` helper. Preserved the Neutron bulk-adjudication safety contract (`bulk-neutron-confirm-checkbox` required before bulk submission, server-side auto-adjudication never touching Neutron).
+  - Updated `CustomToolbar` to MUI X `v9`'s WAI-ARIA roving-tabindex `<Toolbar>` / `<ToolbarButton>` primitives with explicit `showToolbar` on every toolbar-enabled `DataGrid`, enforced by `scripts/validate-ui-invariants.js`.
+  - Migrated date/time pickers to MUI X `v9`'s accessible DOM input structure, consolidated `Grid2` onto unified `Grid`, updated `ListItem` buttons to `ListItemButton`, replaced deprecated `@mui/lab` `Timeline` in `ChartTimeHighlight` with `<Stack>`, enabled global `MuiStack` `useFlexGap: true`, merged `slotProps` cleanly for native `<dialog>` top-layer selects in `AdminDialogSelect` and `SchemaDrivenConfigForm`, and lazy-loaded MUI X `v9` DataGrid and DatePicker locales for 10 of 11 OSCAR languages (`en` eager; `es`/`fr`/`el`/`zh`/`hi`/`ar`/`bn`/`pt`/`ru` dynamic chunks; `ur` falling back to `enUS`).
+  - Added explicit `data-testid="next-camera-btn"` and `aria-label` attributes on camera-cycling buttons, expanded Cypress component coverage (`MuiV9MigrationGuardrails.cy.tsx`, `74/74` specs, `629/629` tests), and paired backwards-compatible selector support in `ORNL/oscar-regression#130`.
+- **11-Language Operator Manual Release Sync (`ORNL/osh-oakridge-modules#178`):**
+  - Synchronized version metadata across all 11 localized Operator Manuals and module READMEs to `4.5.9` with zero PostgreSQL DDL or backend runtime breaking changes (`4.0.0+` / `4.5.8` -> `4.5.9` seamless in-place upgrade).
+
 ## 4.5.8 — 2026-12-15
 
 **OSCAR 4.5.8** is a backend hardening, operational hygiene, and dependency-maintenance release across `ORNL/osh-core`, `ORNL/osh-addons`, `ORNL/osh-oakridge-modules`, and `ORNL/oscar`: aligns ConSys, Bucket, and File Server request logging with `OWSServlet` (`org.vast.ows.trustProxyHeaders` proxy gating, CR/LF/control-character sanitization, and sensitive query-parameter redaction); enforces a length bound on UCUM unit expressions; invokes `EmlRuntimeRegistry` status listeners outside `installLock`; redacts unexpected HTTP 500 error details in `TrainingSandboxServlet`; guards Rapiscan `SetupNeutronConfig`/`SetupNeutronOutput` parsing against malformed or non-finite frames; adds a per-user sliding-window rate limit to diagnostic support bundle downloads; rejects Unicode BiDi format characters in host-admin hold reasons; clears stale `AspectStateManager` parsed state on malformed frames; upgrades `org.bytedeco:ffmpeg-platform` to `8.1.2-1.5.14` (updating `VideoTranscoder` and `FFMpegDecoder` for FFmpeg 8 API compatibility), `com.ghgande:j2mod` to `3.4.0`, and `sensorhub-process-ocr` JUnit dependencies to `6.1.3`; and adds Gradle ecosystem coverage to `.github/dependabot.yml`.
