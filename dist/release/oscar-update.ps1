@@ -18,6 +18,7 @@ param(
     [switch]$BackupFirst,
     [switch]$AllowUnsigned,
     [switch]$AllowDowngrade,
+    [switch]$CompactVhdx,
     [ValidateRange(0, 3600)]
     [int]$WaitForBackupSeconds = 1800,
     [switch]$Json,
@@ -64,6 +65,8 @@ for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
         '-allowunsigned' { $AllowUnsigned = [switch]::Present }
         '--allow-downgrade' { $AllowDowngrade = [switch]::Present }
         '-allowdowngrade' { $AllowDowngrade = [switch]::Present }
+        '--compact-vhdx' { $CompactVhdx = [switch]::Present }
+        '-compactvhdx' { $CompactVhdx = [switch]::Present }
         '--json' { $Json = [switch]::Present }
         '-json' { $Json = [switch]::Present }
         '--yes' { }
@@ -1761,10 +1764,12 @@ function Get-ReleaseCleanupCandidates {
             $nestedChild = Join-Path $entry.FullName ("oscar-" + $verStr)
             if ((Test-Path -LiteralPath $nestedChild -PathType Container) -and
                 (Test-Path -LiteralPath (Join-Path $nestedChild 'oscar-setup.ps1') -PathType Leaf)) {
+                $releaseDir = [IO.Path]::GetFullPath($nestedChild)
                 $childItems = @(Get-ChildItem -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue)
                 if ($childItems.Count -eq 1) {
-                    $releaseDir = [IO.Path]::GetFullPath($nestedChild)
                     $deleteTarget = [IO.Path]::GetFullPath($entry.FullName)
+                } else {
+                    $deleteTarget = $releaseDir
                 }
             }
         }
@@ -1819,16 +1824,18 @@ function Invoke-PostUpgradeCleanup {
     try {
         $activeVer = Get-EnvFileValue -Key 'OSCAR_VERSION' -DefaultValue '' -FilePath (Join-Path $ActiveReleaseDir '.env')
         # Guard: refuse cleanup if a PostgreSQL side-by-side rollback directory is still present.
+        # Use --entrypoint find directly (no sh -c / $var / inner quotes) so Windows PowerShell 5.1 -> wsl.exe
+        # argument marshaling can never corrupt quoting or falsely trigger the rollback guard.
         if (-not [string]::IsNullOrWhiteSpace($activeVer)) {
             $rbCheckInv = Resolve-UpdateDockerInvocation @(
                 'run', '--rm', '--memory=128m', '--pids-limit=64', '--network', 'none', '--read-only',
                 '--user', '999:999', '-v', 'oscar_postgres_data:/var/lib/postgresql:ro',
-                '--entrypoint', 'sh', "oscar-postgis:$activeVer", '-c',
-                'for d in /var/lib/postgresql/.oscar-rollback-*; do [ -e "$d" ] && echo ROLLBACK_PRESENT && break; done'
+                '--entrypoint', 'find', "oscar-postgis:$activeVer",
+                '/var/lib/postgresql', '-maxdepth', '1', '-name', '.oscar-rollback-*'
             )
             $rbCheckInvSplatArgs = @($rbCheckInv.Arguments)
-            $rbOut = (@(& $rbCheckInv.FilePath @rbCheckInvSplatArgs 2>$null) -join '').Trim()
-            if ($rbOut -match 'ROLLBACK_PRESENT') {
+            $rbOut = (@(& $rbCheckInv.FilePath @rbCheckInvSplatArgs 2>$null) -join "`n").Trim()
+            if ($rbOut -match '(?m)^/var/lib/postgresql/\.oscar-rollback-') {
                 Write-Warning 'Skipping post-upgrade cleanup because a PostgreSQL .oscar-rollback-* directory is still present.'
                 return
             }
@@ -1852,7 +1859,7 @@ function Invoke-PostUpgradeCleanup {
             }
             $rVer = Get-EnvFileValue -Key 'OSCAR_VERSION' -DefaultValue '' -FilePath $envPath
             if (-not [string]::IsNullOrWhiteSpace($rVer)) {
-                foreach ($repo in @('oscar', 'oscar-postgis', 'oscar-tunnel', 'oscar-rpm-proxy', 'oscar-academy-proxy', 'oscar-sandbox')) {
+                foreach ($repo in @('oscar', 'oscar-postgis', 'oscar-gateway', 'oscar-tunnel', 'oscar-rpm-proxy', 'oscar-academy-proxy', 'oscar-sandbox', 'ghcr.io/ornl/oscar', 'ghcr.io/ornl/oscar-postgis')) {
                     [void]$protectedImages.Add("${repo}:${rVer}")
                 }
             }
@@ -1872,7 +1879,7 @@ function Invoke-PostUpgradeCleanup {
             $keptExtra = 0
             foreach ($pv in @($priorSemVers.ToArray())) {
                 if ($keptExtra -ge $keepPrior) { break }
-                foreach ($repo in @('oscar', 'oscar-postgis', 'oscar-tunnel', 'oscar-rpm-proxy', 'oscar-academy-proxy', 'oscar-sandbox')) {
+                foreach ($repo in @('oscar', 'oscar-postgis', 'oscar-gateway', 'oscar-tunnel', 'oscar-rpm-proxy', 'oscar-academy-proxy', 'oscar-sandbox', 'ghcr.io/ornl/oscar', 'ghcr.io/ornl/oscar-postgis')) {
                     [void]$protectedImages.Add("${repo}:${pv}")
                 }
                 $keptExtra++
@@ -1896,8 +1903,10 @@ function Invoke-PostUpgradeCleanup {
             }
         }
 
-        # 3. Prune older unreferenced semver OSCAR-repo images ONLY (never custom/baseline/third-party images).
-        $oscarRepos = @('oscar', 'oscar-postgis', 'oscar-tunnel', 'oscar-rpm-proxy', 'oscar-academy-proxy', 'oscar-sandbox')
+        # 3. Prune older unreferenced semver OSCAR-repo images and superseded bundled base tags ONLY
+        # (never custom/baseline/third-party images; keeps active + at most $keepPrior prior version).
+        $oscarRepos = @('oscar', 'oscar-postgis', 'oscar-gateway', 'oscar-tunnel', 'oscar-rpm-proxy', 'oscar-academy-proxy', 'oscar-sandbox')
+        $bundledBaseRepos = @('nginx/nginx-unprivileged', 'postgis/postgis', 'ghcr.io/ornl/postgis')
         $imgListInv = Resolve-UpdateDockerInvocation @('images', '--format', '{{.Repository}}:{{.Tag}}')
         $imgListInvSplatArgs = @($imgListInv.Arguments)
         foreach ($imgRef in @(& $imgListInv.FilePath @imgListInvSplatArgs 2>$null)) {
@@ -1907,22 +1916,36 @@ function Invoke-PostUpgradeCleanup {
             if ($colonIdx -le 0) { continue }
             $repoName = $ref.Substring(0, $colonIdx)
             $tagName = $ref.Substring($colonIdx + 1)
-            if ($tagName -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { continue }
             $leafRepo = if ($repoName.Contains('/')) { $repoName.Substring($repoName.LastIndexOf('/') + 1) } else { $repoName }
-            if ($oscarRepos -notcontains $leafRepo) { continue }
+            $isOscarRepo = ($oscarRepos -contains $leafRepo)
+            $isBundledBase = ($bundledBaseRepos -contains $repoName.ToLowerInvariant())
+            if ($isOscarRepo) {
+                if ($tagName -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { continue }
+            } elseif (-not $isBundledBase) {
+                continue
+            }
             if ($protectedImages.Contains($ref)) { continue }
             $rmiInv = Resolve-UpdateDockerInvocation @('image', 'rm', $ref)
             $rmiInvSplatArgs = @($rmiInv.Arguments)
             & $rmiInv.FilePath @rmiInvSplatArgs *> $null
         }
 
-        # 4. Prune Docker build cache and dangling layers older than 168h (7 days).
-        $builderPruneInv = Resolve-UpdateDockerInvocation @('builder', 'prune', '--force', '--filter', 'until=168h')
-        $builderPruneInvSplatArgs = @($builderPruneInv.Arguments)
-        & $builderPruneInv.FilePath @builderPruneInvSplatArgs *> $null
-        $imgPruneInv = Resolve-UpdateDockerInvocation @('image', 'prune', '--force', '--filter', 'until=168h')
+        # 4. Prune dangling layers immediately and cap Docker BuildKit cache at 4GB (plus >24h stale layers).
+        $imgPruneInv = Resolve-UpdateDockerInvocation @('image', 'prune', '--force', '--filter', 'dangling=true')
         $imgPruneInvSplatArgs = @($imgPruneInv.Arguments)
         & $imgPruneInv.FilePath @imgPruneInvSplatArgs *> $null
+        $bcCap = if (-not [string]::IsNullOrWhiteSpace($env:OSCAR_BUILD_CACHE_KEEP_STORAGE)) { $env:OSCAR_BUILD_CACHE_KEEP_STORAGE.Trim() } else { '4GB' }
+        $builderAgeInv = Resolve-UpdateDockerInvocation @('builder', 'prune', '--force', '--filter', 'until=24h')
+        $builderAgeArgs = @($builderAgeInv.Arguments)
+        & $builderAgeInv.FilePath @builderAgeArgs *> $null
+        $builderCapInv = Resolve-UpdateDockerInvocation @('builder', 'prune', '--force', '--reserved-space', $bcCap)
+        $builderCapArgs = @($builderCapInv.Arguments)
+        & $builderCapInv.FilePath @builderCapArgs *> $null
+        if ($LASTEXITCODE -ne 0) {
+            $builderLegacyInv = Resolve-UpdateDockerInvocation @('builder', 'prune', '--force', '--keep-storage', $bcCap)
+            $builderLegacyArgs = @($builderLegacyInv.Arguments)
+            & $builderLegacyInv.FilePath @builderLegacyArgs *> $null
+        }
 
         # 5. Sweep orphaned ephemeral USB backup staging volumes older than 24h.
         $volListInv = Resolve-UpdateDockerInvocation @('volume', 'ls', '--quiet')
@@ -1950,6 +1973,46 @@ function Invoke-PostUpgradeCleanup {
         $staleVhdxMarker = Join-Path (Join-Path $env:ProgramData 'OSCAR') 'compact-docker-vhdx.pending'
         if (Test-Path -LiteralPath $staleVhdxMarker -PathType Leaf) {
             Remove-Item -LiteralPath $staleVhdxMarker -Force -ErrorAction SilentlyContinue
+        }
+
+        # 6b. Re-compact WSL 2 Normal-zone contiguous memory after post-upgrade Docker image/BuildKit
+        # pruning so heavy build/prune page cache never leaves order>=7 headroom depleted.
+        if ($env:OSCAR_UPDATE_DRY_RUN_UPGRADE -ne '1') {
+            $wslMemInv = Resolve-UpdateDockerInvocation @('info')
+            if ($wslMemInv -and $wslMemInv.IsWslNative) {
+                $wslDistroName = if ($wslMemInv.Runtime -and -not [string]::IsNullOrWhiteSpace([string]$wslMemInv.Runtime.WslDistro)) {
+                    [string]$wslMemInv.Runtime.WslDistro
+                } else {
+                    'OSCAR-Linux'
+                }
+                $wslCompactScript = (@'
+sysctl -w vm.min_free_kbytes=131072 >/dev/null 2>&1 || true
+sysctl -w vm.watermark_scale_factor=200 >/dev/null 2>&1 || true
+[ -w /proc/sys/vm/drop_caches ] && echo 2 >/proc/sys/vm/drop_caches 2>/dev/null || true
+[ -w /proc/sys/vm/compact_memory ] && echo 1 >/proc/sys/vm/compact_memory 2>/dev/null || true
+hi_order=$(awk '$4 == "Normal" { n = $12 + $13 + $14 + $15; has_n = 1 } { t += $12 + $13 + $14 + $15 } END { print (has_n ? n : t) + 0 }' /proc/buddyinfo 2>/dev/null || echo 16)
+if [ "${hi_order:-16}" -lt 16 ]; then
+    [ -w /proc/sys/vm/drop_caches ] && echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
+    [ -w /proc/sys/vm/compact_memory ] && echo 1 >/proc/sys/vm/compact_memory 2>/dev/null || true
+fi
+'@).Replace("`r`n", "`n") + "`n"
+                $wslCompactScript | & $wslMemInv.FilePath -d $wslDistroName -u root -- sh -s *> $null
+            }
+        }
+
+        # 7. Refresh host-health telemetry immediately so /health?tab=infrastructure reflects
+        # post-prune disk headroom, active ext4 usage, and reclaimable VHDX slack.
+        if ($env:OSCAR_UPDATE_DRY_RUN_UPGRADE -ne '1') {
+            $hostHealthScript = Join-Path $ActiveReleaseDir 'oscar-host-health.ps1'
+            if (Test-Path -LiteralPath $hostHealthScript -PathType Leaf) {
+                $hhItem = Get-Item -LiteralPath $hostHealthScript -Force -ErrorAction SilentlyContinue
+                if ($null -ne $hhItem -and (($hhItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                    $psHealthExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                    if (Test-Path -LiteralPath $psHealthExe -PathType Leaf) {
+                        & $psHealthExe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $hostHealthScript snapshot -Quiet *> $null
+                    }
+                }
+            }
         }
     } catch {
         Write-Warning "Post-upgrade cleanup encountered a non-fatal warning: $($_.Exception.Message)"
@@ -1985,11 +2048,13 @@ function Invoke-SystemUpgrade {
         [string]$TargetChannel = '',
         [int]$WaitBudgetSeconds = 1800,
         [bool]$AllowUnsigned = $false,
-        [bool]$AllowDowngrade = $false
+        [bool]$AllowDowngrade = $false,
+        [bool]$CompactVhdx = $false
     )
     if ($JobAction -notlike 'cli-*') {
         $AllowUnsigned = $false
         $AllowDowngrade = $false
+        $CompactVhdx = $false
     }
     if ($WaitBudgetSeconds -lt 0 -or $WaitBudgetSeconds -gt 3600) {
         throw "WaitForBackupSeconds must be between 0 and 3600 (received $WaitBudgetSeconds)."
@@ -2240,6 +2305,28 @@ function Invoke-SystemUpgrade {
                 Write-BridgeStatusJson -State 'COMPLETED' -Stage 'COMPLETED' -Pct 100 -TargetVer $TargetVer -ReqId $ReqId -JobAction $JobAction -Message "Successfully upgraded OSCAR to $TargetVer."
             }
             Write-Host "OSCAR successfully upgraded to $TargetVer in $targetDir" -ForegroundColor Green
+            if ($CompactVhdx) {
+                $migrateScript = Join-Path $targetDir 'oscar-migrate-wsl.ps1'
+                if (Test-Path -LiteralPath $migrateScript -PathType Leaf) {
+                    $mItem = Get-Item -LiteralPath $migrateScript -Force -ErrorAction SilentlyContinue
+                    if ($null -ne $mItem -and (($mItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                        Write-Host 'Running opt-in CLI post-upgrade WSL 2 VHDX compaction (AC power & wait-for-idle guarded)...' -ForegroundColor Cyan
+                        $prevCompactPref = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+                        try {
+                            & $psExe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $migrateScript -Mode compact -Confirm COMPACT -WaitForIdleSeconds 600
+                            if ($LASTEXITCODE -ne 0) {
+                                Write-Warning "Post-upgrade VHDX compaction exited with code $LASTEXITCODE; OSCAR $TargetVer upgrade itself succeeded."
+                            }
+                            $postCompactHealth = Join-Path $targetDir 'oscar-host-health.ps1'
+                            if (Test-Path -LiteralPath $postCompactHealth -PathType Leaf) {
+                                & $psExe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $postCompactHealth snapshot -Quiet *> $null
+                            }
+                        } finally {
+                            $ErrorActionPreference = $prevCompactPref
+                        }
+                    }
+                }
+            }
             return
         }
 
@@ -2555,11 +2642,11 @@ switch ($Action.ToLowerInvariant()) {
             throw 'Use GUI Apply on staged bundles or specify -FromZip <path-to-oscar.zip>.'
         }
         $unixNow = [int64][Math]::Floor(([DateTime]::UtcNow - [DateTime]::SpecifyKind([DateTime]'1970-01-01', [DateTimeKind]::Utc)).TotalSeconds)
-        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $zipPath -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId "cli-$unixNow" -JobAction 'cli-upgrade' -TargetChannel $reqChan -WaitBudgetSeconds $WaitForBackupSeconds -AllowUnsigned ([bool]$AllowUnsigned) -AllowDowngrade ([bool]$AllowDowngrade)
+        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $zipPath -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId "cli-$unixNow" -JobAction 'cli-upgrade' -TargetChannel $reqChan -WaitBudgetSeconds $WaitForBackupSeconds -AllowUnsigned ([bool]$AllowUnsigned) -AllowDowngrade ([bool]$AllowDowngrade) -CompactVhdx ([bool]$CompactVhdx)
     }
     'upgrade' {
         $reqChan = if ($Channel) { Assert-ChannelArg $Channel } else { '' }
-        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $FromZip -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId 'cli' -JobAction 'cli-upgrade' -TargetChannel $reqChan -WaitBudgetSeconds $WaitForBackupSeconds -AllowUnsigned ([bool]$AllowUnsigned) -AllowDowngrade ([bool]$AllowDowngrade)
+        Invoke-SystemUpgrade -TargetVer $Version -ZipSource $FromZip -ExpectedSha $Sha256 -CreateBackupFirst ([bool]$BackupFirst) -ReqId 'cli' -JobAction 'cli-upgrade' -TargetChannel $reqChan -WaitBudgetSeconds $WaitForBackupSeconds -AllowUnsigned ([bool]$AllowUnsigned) -AllowDowngrade ([bool]$AllowDowngrade) -CompactVhdx ([bool]$CompactVhdx)
     }
     'channel' {
         if (-not $Channel) {
@@ -2608,7 +2695,7 @@ switch ($Action.ToLowerInvariant()) {
     default {
         Write-Host 'Usage:'
         Write-Host '  .\oscar.bat update check [--channel stable|dev] [-Json]'
-        Write-Host '  .\oscar.bat update apply [--channel stable|dev] [-Version X.Y.Z] [-FromZip FILE] [-Sha256 HEX] [-BackupFirst] [-WaitForBackupSeconds 0..3600] [-AllowUnsigned] [-AllowDowngrade]'
+        Write-Host '  .\oscar.bat update apply [--channel stable|dev] [-Version X.Y.Z] [-FromZip FILE] [-Sha256 HEX] [-BackupFirst] [-WaitForBackupSeconds 0..3600] [-AllowUnsigned] [-AllowDowngrade] [-CompactVhdx]'
         Write-Host '  .\oscar.bat update channel [stable|dev]'
         Write-Host '  .\oscar.bat update status [-Json]'
         Write-Host '  .\oscar.bat update enable-ui-bridge | disable-ui-bridge'

@@ -527,6 +527,33 @@ const BOARD_ITEMS = [
     { repo: 'ORNL/oscar-regression', kind: 'pr', number: 134, targetColumn: 'Done' },
     { repo: 'ORNL/oscar-regression', kind: 'pr', number: 135, targetColumn: 'Done' },
     { repo: 'ORNL/oscar', kind: 'pr', number: 308, targetColumn: 'Done' },
+    // Incorporated (v4.5.13 — Strict <=1 Prior-Release Disk Pruning, Automated macOS Online fstrim, macOS diskutil Attach & 3-OS Autoinstall USB KVM Certification)
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 136, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 310, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 182, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 176, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 311, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-regression', kind: 'pr', number: 137, targetColumn: 'Done' },
+    // Incorporated (v4.5.14 — 2-Page Duplex BIOS/Troubleshooting One-Sheet, Unified Troubleshooting Guide & 11-Language Contextual In-App Help)
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 183, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 177, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 312, targetColumn: 'Done' },
+    // Incorporated (v4.5.15 — Mutated-IDs Cache, DAILY/24h Defrag, Post-Crash Auto-ANALYZE, Single-Backup Pruning & Zero-Downtime Upgrade Housekeeping)
+    { repo: 'ORNL/oscar', kind: 'pr', number: 313, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-addons', kind: 'pr', number: 53, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 184, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 178, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 314, targetColumn: 'Done' },
+    // Incorporated (v4.5.16 — 11-Language One-Download Guided Installer, Headless Appliance Console, Self-Healing USB Diagnostics & Enterprise EDR Hardening)
+    { repo: 'ORNL/oscar-video-guides', kind: 'pr', number: 33, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 185, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 179, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 315, targetColumn: 'Done' },
+    // Incorporated (v4.5.17 — SCADA 10-Year Ubuntu Host OS & Docker Security Patching, Zero-[trusted=yes] Air-Gapped GPG Bundles & /boot Telemetry)
+    { repo: 'ORNL/oscar-viewer', kind: 'pr', number: 180, targetColumn: 'Done' },
+    { repo: 'ORNL/osh-oakridge-modules', kind: 'pr', number: 186, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 316, targetColumn: 'Done' },
+    { repo: 'ORNL/oscar', kind: 'pr', number: 317, targetColumn: 'Done' },
 ];
 
 function ghGraphql(query, variables = {}) {

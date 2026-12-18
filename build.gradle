@@ -2,7 +2,7 @@ apply from: gradle.oshCoreDir + '/common.gradle'
 description = ''
 
 allprojects {
-    version = "4.5.12"
+    version = "4.5.17"
 }
 
 subprojects {
@@ -100,11 +100,13 @@ distributions{
                     include 'DIAGNOSTICS_AND_FLIGHT_RECORDER.md'
                     include 'REGRESSION_AND_RELEASE_CERTIFICATION.md'
                     include 'UBUNTU_FIELD_SETUP_GUIDE.md'
+                    include 'TROUBLESHOOTING_GUIDE.md'
                     include 'MACOS_DEPLOYMENT_GUIDE.md'
                     include 'CONTINUAL_AND_USB_BACKUP_GUIDE.md'
                     include 'PLUGGABLE_EXTENSIONS_GUIDE.md'
                     include 'CARGO_UFF_INTEGRATION.md'
                     include 'RADIATION_DETECTOR_DRIVER_GUIDE.md'
+                    include 'PHONE_DETECTORS.md'
                     include 'TRAINING_SANDBOX_GUIDE.md'
                     include 'OSCAR_ACADEMY_GUIDE.md'
                     include 'LANE_WEBRELAY_GUIDE.md'
@@ -117,7 +119,7 @@ distributions{
                                 .replace('https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/', '')
                         }
                     }
-                    filesMatching(['RELEASE_NOTES_AND_UPGRADE_GUIDE.md', 'EML_INTEGRATION.md', 'LIVE_VIDEO.md', 'CUSTOM_WIDGET_DASHBOARDS_GUIDE.md', 'VEHICLE_OCR_GUIDE.md', 'IDENTITY_AND_FEDERATION_GUIDE.md', 'STATUS_OF_HEALTH.md', 'PREDICTIVE_SUBSYSTEM_HEALTH_SPEC.md', 'UBUNTU_FIELD_SETUP_GUIDE.md', 'MACOS_DEPLOYMENT_GUIDE.md', 'CONTINUAL_AND_USB_BACKUP_GUIDE.md', 'PLUGGABLE_EXTENSIONS_GUIDE.md', 'CARGO_UFF_INTEGRATION.md', 'RADIATION_DETECTOR_DRIVER_GUIDE.md', 'TRAINING_SANDBOX_GUIDE.md', 'OSCAR_ACADEMY_GUIDE.md', 'LANE_WEBRELAY_GUIDE.md', 'RPM_EDGE_PROXY_GUIDE.md', 'UPS_MONITORING_GUIDE.md', 'NMT_INTEGRATION_GUIDE.md']) {
+                    filesMatching(['RELEASE_NOTES_AND_UPGRADE_GUIDE.md', 'EML_INTEGRATION.md', 'LIVE_VIDEO.md', 'CUSTOM_WIDGET_DASHBOARDS_GUIDE.md', 'VEHICLE_OCR_GUIDE.md', 'IDENTITY_AND_FEDERATION_GUIDE.md', 'STATUS_OF_HEALTH.md', 'PREDICTIVE_SUBSYSTEM_HEALTH_SPEC.md', 'UBUNTU_FIELD_SETUP_GUIDE.md', 'TROUBLESHOOTING_GUIDE.md', 'MACOS_DEPLOYMENT_GUIDE.md', 'CONTINUAL_AND_USB_BACKUP_GUIDE.md', 'PLUGGABLE_EXTENSIONS_GUIDE.md', 'CARGO_UFF_INTEGRATION.md', 'RADIATION_DETECTOR_DRIVER_GUIDE.md', 'TRAINING_SANDBOX_GUIDE.md', 'OSCAR_ACADEMY_GUIDE.md', 'LANE_WEBRELAY_GUIDE.md', 'RPM_EDGE_PROXY_GUIDE.md', 'UPS_MONITORING_GUIDE.md', 'NMT_INTEGRATION_GUIDE.md']) {
                         filter { line ->
                             line.replace('../dist/release/ubuntu/', '../../ubuntu/')
                                 .replace('../dist/release/', '')
@@ -178,11 +180,13 @@ distributions{
                     include 'DIAGNOSTICS_AND_FLIGHT_RECORDER.md'
                     include 'REGRESSION_AND_RELEASE_CERTIFICATION.md'
                     include 'UBUNTU_FIELD_SETUP_GUIDE.md'
+                    include 'TROUBLESHOOTING_GUIDE.md'
                     include 'MACOS_DEPLOYMENT_GUIDE.md'
                     include 'CONTINUAL_AND_USB_BACKUP_GUIDE.md'
                     include 'PLUGGABLE_EXTENSIONS_GUIDE.md'
                     include 'CARGO_UFF_INTEGRATION.md'
                     include 'RADIATION_DETECTOR_DRIVER_GUIDE.md'
+                    include 'PHONE_DETECTORS.md'
                     include 'TRAINING_SANDBOX_GUIDE.md'
                     include 'OSCAR_ACADEMY_GUIDE.md'
                     include 'LANE_WEBRELAY_GUIDE.md'
@@ -195,7 +199,7 @@ distributions{
                                 .replace('https://github.com/ORNL/osh-oakridge-modules/blob/main/docs/', '')
                         }
                     }
-                    filesMatching(['RELEASE_NOTES_AND_UPGRADE_GUIDE.md', 'EML_INTEGRATION.md', 'LIVE_VIDEO.md', 'CUSTOM_WIDGET_DASHBOARDS_GUIDE.md', 'VEHICLE_OCR_GUIDE.md', 'IDENTITY_AND_FEDERATION_GUIDE.md', 'STATUS_OF_HEALTH.md', 'PREDICTIVE_SUBSYSTEM_HEALTH_SPEC.md', 'UBUNTU_FIELD_SETUP_GUIDE.md', 'MACOS_DEPLOYMENT_GUIDE.md', 'CONTINUAL_AND_USB_BACKUP_GUIDE.md', 'PLUGGABLE_EXTENSIONS_GUIDE.md', 'CARGO_UFF_INTEGRATION.md', 'RADIATION_DETECTOR_DRIVER_GUIDE.md', 'TRAINING_SANDBOX_GUIDE.md', 'OSCAR_ACADEMY_GUIDE.md', 'LANE_WEBRELAY_GUIDE.md', 'RPM_EDGE_PROXY_GUIDE.md', 'UPS_MONITORING_GUIDE.md', 'NMT_INTEGRATION_GUIDE.md']) {
+                    filesMatching(['RELEASE_NOTES_AND_UPGRADE_GUIDE.md', 'EML_INTEGRATION.md', 'LIVE_VIDEO.md', 'CUSTOM_WIDGET_DASHBOARDS_GUIDE.md', 'VEHICLE_OCR_GUIDE.md', 'IDENTITY_AND_FEDERATION_GUIDE.md', 'STATUS_OF_HEALTH.md', 'PREDICTIVE_SUBSYSTEM_HEALTH_SPEC.md', 'UBUNTU_FIELD_SETUP_GUIDE.md', 'TROUBLESHOOTING_GUIDE.md', 'MACOS_DEPLOYMENT_GUIDE.md', 'CONTINUAL_AND_USB_BACKUP_GUIDE.md', 'PLUGGABLE_EXTENSIONS_GUIDE.md', 'CARGO_UFF_INTEGRATION.md', 'RADIATION_DETECTOR_DRIVER_GUIDE.md', 'TRAINING_SANDBOX_GUIDE.md', 'OSCAR_ACADEMY_GUIDE.md', 'LANE_WEBRELAY_GUIDE.md', 'RPM_EDGE_PROXY_GUIDE.md', 'UPS_MONITORING_GUIDE.md', 'NMT_INTEGRATION_GUIDE.md']) {
                         filter { line ->
                             line.replace('../dist/release/ubuntu/', '../ubuntu/')
                                 .replace('../dist/release/', '')
@@ -343,6 +347,7 @@ distributions{
                 include 'oscar-host-health.sh'
                 include 'oscar-host-admin.ps1'
                 include 'oscar-host-admin.sh'
+                include 'oscar-os-patch.sh'
                 include 'oscar-macos-vm.sh'
                 include 'oscar-setup.ps1'
                 include 'oscar-setup.sh'
@@ -363,6 +368,15 @@ distributions{
                 include 'ubuntu/README.md'
                 include 'ubuntu/site-network.example.env'
                 include 'ubuntu/ansible-site-hosts.yml'
+                include 'ubuntu/Install-OSCAR.bat'
+                include 'ubuntu/Install-OSCAR.command'
+                include 'ubuntu/Install-OSCAR.sh'
+                include 'ubuntu/oscar-installer-lib.py'
+                include 'ubuntu/oscar-installer-server.py'
+                include 'ubuntu/oscar-installer-win.ps1'
+                include 'ubuntu/oscar-installer-win-lib.ps1'
+                include 'ubuntu/installer-ui/index.html'
+                include 'ubuntu/locales/*.json'
                 include 'ubuntu/create-autoinstall-usb.bat'
                 include 'ubuntu/create-autoinstall-usb.sh'
                 include 'ubuntu/create-autoinstall-usb.ps1'
@@ -372,9 +386,12 @@ distributions{
                 include 'ubuntu/autoinstall/stage-oscar.sh'
                 include 'ubuntu/autoinstall/oscar-unpack-bundle.py'
                 include 'ubuntu/autoinstall/oscar-wizard'
+                include 'ubuntu/autoinstall/oscar-appliance-console.py'
+                include 'ubuntu/autoinstall/oscar-capture-install-failure.sh'
                 include 'ubuntu/netplan/01-single-nic-static.yaml.example'
                 include 'ubuntu/netplan/02-dual-nic-operator-and-sensor-vlan.yaml.example'
                 include 'validate-storage-archive.sh'
+                include 'docker-archive-keyring.asc'
                 include 'release-signing-pubkey.pem'
                 include 'verify-bundle.ps1'
                 include 'verify-bundle.sh'
@@ -387,7 +404,7 @@ distributions{
                 filesMatching(['DEPLOYMENT.md', 'QUICKSTART.md']) {
                     filter { line -> line.replace('../../docs/', 'documentation/') }
                 }
-                filesMatching(['**/*.sh', 'oscar-academy-agent.py', 'ubuntu/autoinstall/oscar-unpack-bundle.py', 'ubuntu/autoinstall/oscar-wizard']) {
+                filesMatching(['**/*.sh', '**/*.command', 'oscar-academy-agent.py', 'ubuntu/oscar-installer-lib.py', 'ubuntu/oscar-installer-server.py', 'ubuntu/autoinstall/oscar-unpack-bundle.py', 'ubuntu/autoinstall/oscar-appliance-console.py', 'ubuntu/autoinstall/oscar-wizard']) {
                     // Preserve desktop/terminal launchability in the release ZIP,
                     // even when the archive is assembled on Windows.
                     permissions {

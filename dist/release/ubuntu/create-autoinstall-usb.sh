@@ -25,6 +25,10 @@ template_meta_data="$ubuntu_dir/autoinstall/meta-data"
 template_stage_oscar="$ubuntu_dir/autoinstall/stage-oscar.sh"
 template_unpack_bundle="$ubuntu_dir/autoinstall/oscar-unpack-bundle.py"
 template_oscar_wizard="$ubuntu_dir/autoinstall/oscar-wizard"
+template_appliance_console="$ubuntu_dir/autoinstall/oscar-appliance-console.py"
+template_capture_failure="$ubuntu_dir/autoinstall/oscar-capture-install-failure.sh"
+template_installer_lib="$ubuntu_dir/oscar-installer-lib.py"
+template_locales_dir="$ubuntu_dir/locales"
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 info() { printf '==> %s\n' "$*"; }
@@ -78,6 +82,11 @@ Usage:
   sudo bash create-autoinstall-usb.sh --list-drives               (List candidate removable USB drives)
   sudo bash create-autoinstall-usb.sh \
       [--profile server|desktop] \
+      [--download [--ubuntu-version 26.04|24.04]] \
+      [--target-lang en|es|fr|el|zh|hi|ar|bn|pt|ru|ur] \
+      [--keyboard us|es|fr|gr|ara|in|bd|br|ru|pk|...] \
+      [--timezone UTC|America/New_York|...] \
+      [--handover-html /path/to/OSCAR-Handover-Guide.html | --no-handover-html] \
       --iso /path/to/ubuntu-26.04.1-live-server-amd64.iso \
       [--offline-bundle /path/to/oscar-4.5.12-ubuntu-x86_64-offline-full.zip] \
       (--device /dev/sdX | --output-image /path/to/autoinstall.img) \
@@ -514,6 +523,9 @@ render_custom_user_data() {
         "installProfile" "$inst_profile"
         "operatorUser" "$op_user"
         "operatorPassHash" "$op_pass_hash"
+        "targetLang" "${target_lang_val:-en}"
+        "keyboardLayout" "${keyboard_layout_val:-us}"
+        "timezoneVal" "${timezone_val:-UTC}"
     )
     local item
     for item in "${ssh_keys[@]+"${ssh_keys[@]}"}"; do
@@ -549,9 +561,22 @@ ssh_keys_only_flag = kv.get("sshKeysOnly", "false")
 install_profile = kv.get("installProfile", "server")
 operator_user = kv.get("operatorUser", "oscarop")
 operator_pass_hash = kv.get("operatorPassHash", "")
+target_lang = kv.get("targetLang", "en") or "en"
+keyboard_layout = kv.get("keyboardLayout", "us") or "us"
+timezone_val = kv.get("timezoneVal", "UTC") or "UTC"
+
+locale_map = {
+    "en": "en_US.UTF-8", "es": "es_ES.UTF-8", "fr": "fr_FR.UTF-8", "el": "el_GR.UTF-8",
+    "zh": "zh_CN.UTF-8", "hi": "hi_IN.UTF-8", "ar": "ar_EG.UTF-8", "bn": "bn_BD.UTF-8",
+    "pt": "pt_BR.UTF-8", "ru": "ru_RU.UTF-8", "ur": "ur_PK.UTF-8",
+}
+target_locale = locale_map.get(target_lang, "en_US.UTF-8")
 
 text = pathlib.Path(tpl_path).read_text(encoding="utf-8")
 
+text = re.sub(r"(^\s*locale:\s*).*$", rf"\g<1>{target_locale}", text, count=1, flags=re.M)
+text = re.sub(r"(^\s*timezone:\s*).*$", rf"\g<1>{timezone_val}", text, count=1, flags=re.M)
+text = re.sub(r"(^\s*layout:\s*).*$", rf"\g<1>{keyboard_layout}", text, count=1, flags=re.M)
 text = re.sub(r"(^\s*hostname:\s*).*$", rf"\g<1>{hostname}", text, count=1, flags=re.M)
 text = re.sub(r"(^\s*username:\s*).*$", rf"\g<1>{username}", text, count=1, flags=re.M)
 if pass_hash:
@@ -621,6 +646,8 @@ if install_profile == "desktop":
             ],
         }
     }
+    if target_lang and target_lang != "en":
+        firefox_policies["policies"]["RequestedLocales"] = [target_lang, "en-US"]
     firefox_policies_str = json.dumps(firefox_policies, indent=2)
 
     ssh_keys_block = ""
@@ -639,7 +666,8 @@ if install_profile == "desktop":
 
     desktop_inner = f"""mkdir -p /etc/oscar /etc/firefox/policies /usr/share/applications /etc/skel/Desktop
 printf "%s\\n" "desktop" > /etc/oscar/install-profile
-chmod 0644 /etc/oscar/install-profile
+touch /etc/oscar/desktop-profile
+chmod 0644 /etc/oscar/install-profile /etc/oscar/desktop-profile
 {ssh_keys_block}if ! id -u {operator_user} >/dev/null 2>&1; then
   useradd -m -s /bin/bash -c "OSCAR Local Operator" {operator_user}
 fi
@@ -788,6 +816,19 @@ for _gis_user in {username} {operator_user}; do
     chmod 0644 "/home/$_gis_user/.config/gnome-initial-setup-done" "/home/$_gis_user/.config/gnome-initial-setup/upgrade-26.04-done"
   fi
 done
+# Suppress GNOME Software Updater popups for non-admin desktop operator user (OS updates managed in OSCAR /health)
+if id -u {operator_user} >/dev/null 2>&1; then
+  install -d -m 0755 -o {operator_user} -g {operator_user} /home/{operator_user}/.config/autostart
+  cat >/home/{operator_user}/.config/autostart/update-notifier.desktop <<\\OSCAR_NO_UPDATENOTIFIER_EOF
+[Desktop Entry]
+Type=Application
+Name=Update Notifier
+Hidden=true
+X-GNOME-Autostart-enabled=false
+OSCAR_NO_UPDATENOTIFIER_EOF
+  chown {operator_user}:{operator_user} /home/{operator_user}/.config/autostart/update-notifier.desktop
+  chmod 0644 /home/{operator_user}/.config/autostart/update-notifier.desktop
+fi
 cat >/etc/firefox/policies/policies.json <<\\OSCAR_FIREFOX_POLICIES_EOF
 {firefox_policies_str}
 OSCAR_FIREFOX_POLICIES_EOF
@@ -803,7 +844,7 @@ chmod 0644 /etc/firefox/policies/policies.json
         "      curtin in-target --target=/target -- bash -euc \x27\n"
         f"{indented_body}\n"
         "      \x27\n"
-        "    - curtin in-target --target=/target -- sh -c \"mkdir -p /etc/dconf/profile /etc/dconf/db/local.d && printf \x27user-db:user\\nsystem-db:local\\n\x27 > /etc/dconf/profile/user && printf \\\"[org/gnome/settings-daemon/plugins/power]\\nsleep-inactive-ac-type=\x27nothing\x27\\nsleep-inactive-ac-timeout=0\\n\\\" > /etc/dconf/db/local.d/00-oscar-workstation && chmod 0644 /etc/dconf/profile/user /etc/dconf/db/local.d/00-oscar-workstation && dconf update || true\"\n"
+        "    - curtin in-target --target=/target -- sh -c \"mkdir -p /etc/dconf/profile /etc/dconf/db/local.d && printf \x27user-db:user\\nsystem-db:local\\n\x27 > /etc/dconf/profile/user && printf \\\"[org/gnome/settings-daemon/plugins/power]\\nsleep-inactive-ac-type=\x27nothing\x27\\nsleep-inactive-ac-timeout=0\\n\\n[com/ubuntu/update-notifier]\\nno-show-notifications=true\\n\\\" > /etc/dconf/db/local.d/00-oscar-workstation && chmod 0644 /etc/dconf/profile/user /etc/dconf/db/local.d/00-oscar-workstation && dconf update || true\"\n"
     )
     if not text.endswith("\n"):
         text += "\n"
@@ -1172,6 +1213,9 @@ BADGE_DARK = (0.200, 0.255, 0.333)
 AMBER_BG = (0.996, 0.953, 0.780)
 AMBER_BORDER = (0.851, 0.467, 0.024)
 AMBER_TEXT = (0.573, 0.251, 0.055)
+RED_BG = (0.996, 0.929, 0.929)
+RED_BORDER = (0.780, 0.145, 0.145)
+RED_TEXT = (0.549, 0.090, 0.090)
 ROW_ALT = (0.969, 0.980, 0.988)
 WHITE = (1.0, 1.0, 1.0)
 BORDER = (0.796, 0.835, 0.882)
@@ -1341,21 +1385,114 @@ draw_text(MARGIN_L + 8, sign_y + 33.5, "FIELD DEPLOYMENT SIGN-OFF", font="F2", s
 draw_text(MARGIN_L + 8, sign_y + 20.5, "Site / Facility: _____________________________________   Assigned IP: _________________________   Date: __________________", font="F1", size=8.0, color=TEXT_DARK)
 draw_text(MARGIN_L + 8, sign_y + 7.5, "Technician: __________________________________________   Signature: ___________________________   Binder Ref: ____________", font="F1", size=8.0, color=TEXT_DARK)
 
-# Bottom Micro-Footer
-draw_text(MARGIN_L, 24.0, f"OSCAR Bare-Metal Autoinstall USB Creator   |   Host: {hostname}   |   Page 1 of 1   |   Local workstation copy only (NOT stored on USB)", font="F1", size=7.0, color=TEXT_MUTED)
+# Bottom Micro-Footer (Page 1)
+draw_text(MARGIN_L, 24.0, f"OSCAR Bare-Metal Autoinstall USB Creator   |   Host: {hostname}   |   Page 1 of 2 (Turn over for BIOS Checklist & Troubleshooting)   |   Local copy only", font="F1", size=7.0, color=TEXT_MUTED)
 
 stream_bytes = ("\n".join(cmds) + "\n").encode("latin-1")
 
-# Assemble valid PDF 1.4 with exact xref offsets
+# Page 2 (Back Side -- Print Double-Sided): Pre-Boot Safe BIOS Checklist & Field Troubleshooting
+cmds = []
+cur_y = 758.0
+p2_header_h = 44.0
+rect(MARGIN_L, cur_y - p2_header_h, CONTENT_W, p2_header_h, fill=NAVY)
+draw_text(MARGIN_L + 12, cur_y - 18, "OSCAR FIELD REFERENCE -- PRE-BOOT BIOS CHECKLIST & QUICK TROUBLESHOOTING", font="F2", size=11.5, color=WHITE)
+p2_sub = f"Target Host: {hostname}   |   OSCAR: {oscar_version}   |   Page 2 of 2 (Back Side -- Site Binder)"
+draw_text(MARGIN_L + 12, cur_y - 34, p2_sub[:115], font="F1", size=8.4, color=(0.82, 0.87, 0.93))
+cur_y -= (p2_header_h + 7.0)
+
+# Red Safety Guardrail Strip: Settings NOT to Change
+red_h = 44.0
+rect(MARGIN_L, cur_y - red_h, CONTENT_W, red_h, fill=RED_BG, stroke=RED_BORDER, lw=1.0)
+draw_text(MARGIN_L + 8, cur_y - 11.5, "DO NOT CHANGE THESE BIOS / UEFI SETTINGS (RISK OF MAKING COMPUTER UNBOOTABLE)", font="F2", size=8.0, color=RED_TEXT)
+draw_text(MARGIN_L + 8, cur_y - 22.5, "1) NEVER switch Boot Mode from UEFI to Legacy / CSM.   2) NEVER clear Secure Boot Platform Keys (PK) or enter Custom Key Mode.", font="F1", size=7.5, color=RED_TEXT)
+draw_text(MARGIN_L + 8, cur_y - 33.0, "3) NEVER clear TPM keys while Windows BitLocker is active without a recovery key.   4) NEVER change CPU voltage or RAM overclocking.", font="F1", size=7.5, color=RED_TEXT)
+cur_y -= (red_h + 8.0)
+
+draw_section_header("4. PRE-BOOT BIOS / UEFI CHECKLIST (SAFE & REVERSIBLE SETTINGS ONLY)")
+bios_steps = [
+    "UEFI Secure Boot -- Keep ENABLED: Ubuntu 26.04 / 24.04 LTS uses a Microsoft-signed UEFI shim; do not disable Secure Boot.",
+    "USB Boot & One-Time Boot Menu -- Enable USB Boot if disabled, then press the vendor Boot Menu key at power-on (Dell/Lenovo: F12, HP: F9, ASUS: F8/Esc, Supermicro/Intel: F11) and choose UEFI: <USB Drive>.",
+    "Storage Controller (ONLY if Ubuntu reports 'No disk found') -- Some Dell/HP/ASUS PCs ship set to Intel VMD or RAID On, hiding the NVMe SSD from Linux. Switch strictly to AHCI / NVMe (reversible), save, and reboot USB.",
+    "Windows Fast Startup & Existing BitLocker -- Fully shut down Windows (Shift + Shut Down) before booting USB. Existing BitLocker on an old Windows drive does not block a fresh OSCAR wipe-and-install once the SSD is visible.",
+    "Wired Ethernet for Air-Gapped Installs -- Connect wired Gigabit Ethernet (inbox Linux drivers). Avoid exotic Wi-Fi 7 or unverified USB-Ethernet dongles during air-gapped provisioning.",
+    "Unplug Extra External Drives -- Disconnect backup or data USB drives before booting the installer USB so only the internal target NVMe/SSD and installer USB are attached.",
+]
+bios_wrapped = [wrap_line(s, max_chars=120, max_lines=3) for s in bios_steps]
+bios_lines = sum(len(ws) for ws in bios_wrapped)
+bios_line_step = 9.4
+bios_gap = 3.0
+bios_panel_h = 10.0 + bios_lines * bios_line_step + len(bios_wrapped) * bios_gap + 4.0
+rect(MARGIN_L, cur_y - bios_panel_h, CONTENT_W, bios_panel_h, fill=WHITE, stroke=BORDER, lw=0.6)
+by = cur_y - 12.0
+for ws in bios_wrapped:
+    rect(MARGIN_L + 8, by - 1.0, 6.2, 6.2, fill=WHITE, stroke=SLATE, lw=0.6)
+    for sl in ws:
+        draw_text(MARGIN_L + 19, by, sl, font="F1", size=7.8, color=TEXT_DARK)
+        by -= bios_line_step
+    by -= bios_gap
+cur_y -= (bios_panel_h + 9.0)
+
+draw_section_header("5. FIELD INSTALL, NETWORK/TLS, CAMERA & DETECTOR QUICK TROUBLESHOOTING")
+t_rows = [
+    ("Installer reports 'No disk found'", "Enter BIOS -> Storage Controller -> change Intel VMD / RAID On to AHCI / NVMe (keep UEFI + Secure Boot ON), save, and reboot USB."),
+    ("USB copy warning / slow USB stick", "Fail-soft staging still completes Ubuntu OS. After reboot, re-insert USB, sign in as admin, run 'sudo oscar-wizard', and check /var/log/oscar-media-stage.log."),
+    ("Browser TLS warning (:443 / :8444)", "Desktop: open OSCAR Console in Firefox (auto-trusts tls/local-ca.crt). Chrome or other LAN PCs: open /health?tab=infrastructure -> Download Local Root CA and import once."),
+    ("Server LAN IP changed (DHCP / move)", "If UI is reachable: /health?tab=infrastructure -> TLS Certificate -> enter new IP SAN -> Refresh TLS (~3s). To change the host OS NIC IP itself: sudo bash oscar.sh apply-site-network."),
+    ("Camera blank / 'Preparing live video'", "OSCAR requires H.264 (codec_name=h264). If a camera defaults to H.265/HEVC, switch Primary Stream (and optional Substream) to H.264, 15 fps, 1-2s keyframe interval in camera UI."),
+    ("RS-350 / Aspect / Kromek / Phone offline", "Confirm static IP & port reachability from the server (Rapiscan :1600, Aspect Modbus :502, RS-350 TCP/HTTP, OSCAR-MIKE mobile-ingest account) and inspect /admin/ + /health."),
+    ("USB NVMe backup drive disconnects", "Power 1-4 TB M.2 NVMe enclosures through a mains-powered USB 3.2 Gen 2 hub or 15W USB-C port (avoid unpowered front USB 2.0). Verify under /usb-backups."),
+    ("Windows WSL 2 disk / Support Bundle", "On Windows 11, reclaim WSL 2 space in-browser via /health?tab=infrastructure -> Compact WSL 2 VHDX (type COMPACT). Export a redacted Support Bundle anytime from Help (?) or /health."),
+]
+t_label_w = 152.0
+t_val_x = MARGIN_L + t_label_w + 6.0
+t_top_y = cur_y
+for idx, (sym, fix) in enumerate(t_rows):
+    sym_lines = wrap_line(sym, max_chars=29, max_lines=2)
+    fix_lines = wrap_line(fix, max_chars=84, max_lines=3)
+    n_lines = max(len(sym_lines), len(fix_lines))
+    row_h = max(16.0, 6.0 + n_lines * 9.3)
+    bg = ROW_ALT if (idx % 2 == 1) else WHITE
+    rect(MARGIN_L, cur_y - row_h, CONTENT_W, row_h, fill=bg)
+    line(MARGIN_L, cur_y - row_h, MARGIN_L + CONTENT_W, cur_y - row_h, stroke=BORDER, lw=0.45)
+    sy = cur_y - 10.0
+    for sl in sym_lines:
+        draw_text(MARGIN_L + 7, sy, sl, font="F2", size=7.6, color=TEXT_MUTED)
+        sy -= 9.3
+    fy = cur_y - 10.0
+    for fl in fix_lines:
+        draw_text(t_val_x, fy, fl, font="F1", size=7.8, color=TEXT_DARK)
+        fy -= 9.3
+    cur_y -= row_h
+line(MARGIN_L + t_label_w, t_top_y, MARGIN_L + t_label_w, cur_y, stroke=BORDER, lw=0.5)
+rect(MARGIN_L, cur_y, CONTENT_W, t_top_y - cur_y, fill=None, stroke=BORDER, lw=0.6)
+cur_y -= 10.0
+
+draw_section_header("6. FIELD DIAGNOSTIC & RECOVERY COMMAND REFERENCE (RUN ON HOST CONSOLE / SSH)")
+diag_box_h = 66.0
+rect(MARGIN_L, cur_y - diag_box_h, CONTENT_W, diag_box_h, fill=CODE_BG, stroke=BORDER, lw=0.6)
+draw_text(MARGIN_L + 10, cur_y - 12.5, "Host & Stack Check:  sudo bash /srv/oscar/oscar-*/oscar.sh host-check   |   sudo bash /srv/oscar/oscar-*/oscar.sh status", font="F3", size=7.2, color=NAVY)
+draw_text(MARGIN_L + 10, cur_y - 24.0, "Network & TLS:       sudo bash /srv/oscar/oscar-*/oscar.sh apply-site-network   |   oscar.sh refresh-tls --tls-san <IP>", font="F3", size=7.2, color=NAVY)
+draw_text(MARGIN_L + 10, cur_y - 35.5, "Camera Codec Check:  ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height rtsp://<CAM_IP>/...", font="F3", size=7.2, color=NAVY)
+draw_text(MARGIN_L + 10, cur_y - 47.0, "Install Logs:        /var/log/oscar-media-stage.log   |   /var/log/oscar-autoprovision.log   |   sudo oscar-wizard", font="F3", size=7.2, color=NAVY)
+draw_text(MARGIN_L + 10, cur_y - 58.5, "Support Bundle:      sudo bash /srv/oscar/oscar-*/oscar.sh support-bundle   (or Help (?) / /health in browser)", font="F3", size=7.2, color=NAVY)
+
+# Page 2 Bottom Micro-Footer
+draw_text(MARGIN_L, 24.0, f"OSCAR Bare-Metal Autoinstall USB Creator   |   Host: {hostname}   |   Page 2 of 2 (Back: BIOS & Troubleshooting)   |   In-App Help (?) & docs/TROUBLESHOOTING_GUIDE.md", font="F1", size=7.0, color=TEXT_MUTED)
+
+p2_stream_bytes = ("\n".join(cmds) + "\n").encode("latin-1")
+
+# Assemble valid 2-page PDF 1.4 with exact xref offsets
 objects = [
     b"<< /Type /Catalog /Pages 2 0 R >>",
-    b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    b"<< /Type /Pages /Kids [3 0 R 9 0 R] /Count 2 >>",
     f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W:.0f} {PAGE_H:.0f}] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R /F4 7 0 R >> >> /Contents 8 0 R >>".encode("ascii"),
     b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
     b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
     b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>",
     b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>",
     f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"endstream",
+    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W:.0f} {PAGE_H:.0f}] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R /F4 7 0 R >> >> /Contents 10 0 R >>".encode("ascii"),
+    f"<< /Length {len(p2_stream_bytes)} >>\nstream\n".encode("ascii") + p2_stream_bytes + b"endstream",
 ]
 
 out = bytearray()
@@ -1480,7 +1617,15 @@ sys.stdout.write(json.dumps(obj))
 }
 
 want_gui=false
+want_legacy_gui=false
 want_tui=false
+want_download=false
+ubuntu_version_val='26.04'
+target_lang_val='en'
+keyboard_layout_val='us'
+timezone_val='UTC'
+handover_html_path=''
+no_handover_html=false
 list_only=false
 install_profile='server'
 profile_explicit=false
@@ -1528,7 +1673,15 @@ declare -a seed_files=()
 while (($# > 0)); do
     case "$1" in
         --gui) want_gui=true; shift ;;
+        --legacy-gui) want_gui=true; want_legacy_gui=true; shift ;;
         --tui) want_tui=true; shift ;;
+        --download) want_download=true; shift ;;
+        --ubuntu-version) ubuntu_version_val=${2:?missing --ubuntu-version}; shift 2 ;;
+        --target-lang|--lang) target_lang_val=${2:?missing --target-lang}; shift 2 ;;
+        --keyboard) keyboard_layout_val=${2:?missing --keyboard}; shift 2 ;;
+        --timezone) timezone_val=${2:?missing --timezone}; shift 2 ;;
+        --handover-html) handover_html_path=${2:?missing --handover-html}; shift 2 ;;
+        --no-handover-html) no_handover_html=true; shift ;;
         --list-drives) list_only=true; shift ;;
         --profile) install_profile=${2:?missing --profile}; profile_explicit=true; shift 2 ;;
         --iso) iso_path=${2:?missing --iso}; shift 2 ;;
@@ -1566,6 +1719,29 @@ while (($# > 0)); do
 done
 
 [[ $install_profile == server || $install_profile == desktop ]] || fail "Invalid --profile: '$install_profile' (must be 'server' or 'desktop')."
+[[ $ubuntu_version_val == 26.04 || $ubuntu_version_val == 24.04 ]] || fail "Invalid --ubuntu-version: '$ubuntu_version_val' (must be '26.04' or '24.04')."
+[[ $target_lang_val =~ ^(en|es|fr|el|zh|hi|ar|bn|pt|ru|ur)$ ]] || fail "Invalid --target-lang: '$target_lang_val'."
+[[ $keyboard_layout_val =~ ^[a-z0-9_-]{1,16}$ ]] || fail "Invalid --keyboard layout: '$keyboard_layout_val'."
+[[ $timezone_val =~ ^[A-Za-z0-9_/+.-]{1,64}$ ]] || fail "Invalid --timezone: '$timezone_val'."
+
+if $want_gui && ! $want_legacy_gui && ! $want_tui && [[ -f "$ubuntu_dir/oscar-installer-server.py" && -f "$ubuntu_dir/installer-ui/index.html" ]]; then
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; assert sys.version_info >= (3, 8)' >/dev/null 2>&1; then
+        exec python3 "$ubuntu_dir/oscar-installer-server.py"
+    fi
+fi
+
+if $want_download && [[ -f "$template_installer_lib" ]]; then
+    if [[ -z $iso_path ]]; then
+        info "Auto-downloading and verifying Ubuntu ${ubuntu_version_val} LTS (${install_profile}) ISO..."
+        iso_json=$(python3 "$template_installer_lib" download-ubuntu --series "$ubuntu_version_val" --profile "$install_profile")
+        iso_path=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["path"])' "$iso_json")
+    fi
+    if [[ -z $offline_bundle ]]; then
+        info "Auto-downloading and verifying signed OSCAR offline bundle (Ed25519 + SHA-256)..."
+        osc_json=$(python3 "$template_installer_lib" download-oscar --kind offline-full)
+        offline_bundle=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["path"])' "$osc_json")
+    fi
+fi
 
 validate_desktop_operator_user() {
     valid_linux_username "$operator_user_val" || fail "Invalid --operator-user: $operator_user_val"
@@ -1724,9 +1900,12 @@ fi
 [[ $username_val =~ ^[a-z_][a-z0-9_-]{0,30}$ ]] || fail "Invalid Linux --username: $username_val"
 
 if [[ $host_os == Darwin ]]; then
-    for req_cmd in diskutil hdiutil mount_cd9660 python3 shasum; do
+    for req_cmd in diskutil mount_cd9660 python3 shasum; do
         command -v "$req_cmd" >/dev/null 2>&1 || fail "Required macOS system tool '$req_cmd' is missing."
     done
+    if ! diskutil image attach -h >/dev/null 2>&1 && ! command -v hdiutil >/dev/null 2>&1; then
+        fail "Required macOS image-attach tool ('diskutil image attach' or 'hdiutil') is missing."
+    fi
 else
     for req_cmd in dd sgdisk mkfs.vfat python3 sha256sum; do
         command -v "$req_cmd" >/dev/null 2>&1 || fail "Required tool '$req_cmd' is missing (apt-get install -y gdisk dosfstools python3)."
@@ -2311,6 +2490,33 @@ cidata_mnt="$work_dir/mnt-cidata"
 media_mnt="$work_dir/mnt-media"
 mkdir -p "$iso_mnt" "$live_mnt" "$cidata_mnt" "$media_mnt"
 
+darwin_attach_image() {
+    local mode=$1 img_file=$2 dev_out=''
+    if diskutil image attach -h >/dev/null 2>&1; then
+        if [[ $mode == iso ]]; then
+            dev_out=$(diskutil image attach --readOnly --nobrowse --noMount "$img_file" 2>/dev/null | awk 'NR==1{print $1}' || true)
+        else
+            dev_out=$(diskutil image attach --noMount "$img_file" 2>/dev/null | awk 'NR==1{print $1}' || true)
+        fi
+    fi
+    if [[ -z $dev_out ]] && command -v hdiutil >/dev/null 2>&1; then
+        if [[ $mode == iso ]]; then
+            dev_out=$(hdiutil attach -readonly -nobrowse -noverify -nomount "$img_file" | awk 'NR==1{print $1}')
+        else
+            dev_out=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$img_file" | awk 'NR==1{print $1}')
+        fi
+    fi
+    printf '%s' "$dev_out"
+}
+
+darwin_detach_image() {
+    local dev_path=$1
+    [[ -n $dev_path ]] || return 0
+    diskutil eject "$dev_path" >/dev/null 2>&1 \
+        || hdiutil detach -force "$dev_path" >/dev/null 2>&1 \
+        || true
+}
+
 cleanup() {
     local rc=$?
     local _os=${host_os:-$(uname -s)}
@@ -2324,8 +2530,8 @@ cleanup() {
         [[ -n ${live_mnt:-} ]] && { umount "$live_mnt" 2>/dev/null || diskutil unmount force "$live_mnt" >/dev/null 2>&1 || true; }
         [[ -n ${cidata_mnt:-} ]] && { umount "$cidata_mnt" 2>/dev/null || diskutil unmount force "$cidata_mnt" >/dev/null 2>&1 || true; }
         [[ -n ${media_mnt:-} ]] && { umount "$media_mnt" 2>/dev/null || diskutil unmount force "$media_mnt" >/dev/null 2>&1 || true; }
-        [[ -n ${darwin_iso_dev:-} ]] && hdiutil detach -force "$darwin_iso_dev" >/dev/null 2>&1 || true
-        [[ -n ${darwin_img_dev:-} ]] && hdiutil detach -force "$darwin_img_dev" >/dev/null 2>&1 || true
+        [[ -n ${darwin_iso_dev:-} ]] && darwin_detach_image "$darwin_iso_dev"
+        [[ -n ${darwin_img_dev:-} ]] && darwin_detach_image "$darwin_img_dev"
     else
         [[ -n ${iso_mnt:-} ]] && mountpoint -q "$iso_mnt" 2>/dev/null && umount "$iso_mnt"
         [[ -n ${live_mnt:-} ]] && mountpoint -q "$live_mnt" 2>/dev/null && umount "$live_mnt"
@@ -2402,8 +2608,8 @@ done
 # Validate ISO matches selected profile and keep mounted read-only for unified UEFI Secure Boot FAT32 extraction
 info "Mounting Ubuntu ISO read-only to verify UEFI Secure Boot & ${install_profile} squashfs..."
 if [[ $host_os == Darwin ]]; then
-    darwin_iso_dev=$(hdiutil attach -readonly -nobrowse -noverify -nomount "$iso_path" | awk 'NR==1{print $1}')
-    [[ -n $darwin_iso_dev ]] || fail "Failed to attach Ubuntu ISO via hdiutil: $iso_path"
+    darwin_iso_dev=$(darwin_attach_image iso "$iso_path")
+    [[ -n $darwin_iso_dev ]] || fail "Failed to attach Ubuntu ISO on macOS: $iso_path"
     mount_cd9660 -o rdonly "$darwin_iso_dev" "$iso_mnt" || fail "Failed to mount Ubuntu ISO via mount_cd9660: $iso_path"
 else
     mount -o loop,ro "$iso_path" "$iso_mnt"
@@ -2458,8 +2664,8 @@ import sys
 with open(sys.argv[1], "wb") as fh:
     fh.truncate(int(sys.argv[2]) * 1024 * 1024 * 1024)
 PY
-        darwin_img_dev=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$output_image" | awk 'NR==1{print $1}')
-        [[ -n $darwin_img_dev ]] || fail "Failed to attach raw image via hdiutil: $output_image"
+        darwin_img_dev=$(darwin_attach_image raw "$output_image")
+        [[ -n $darwin_img_dev ]] || fail "Failed to attach raw image on macOS: $output_image"
         write_target=$darwin_img_dev
     else
         truncate -s "${output_image_size_gib}G" "$output_image"
@@ -2559,7 +2765,7 @@ PY
     sync
     diskutil unmount "$live_mnt" >/dev/null
     umount "$iso_mnt"
-    hdiutil detach -force "$darwin_iso_dev" >/dev/null 2>&1 || true
+    darwin_detach_image "$darwin_iso_dev"
     darwin_iso_dev=''
 
     info "Staging cloud-init autoinstall profile + standalone helpers to $p_cidata (FAT32 CIDATA)..."
@@ -2569,6 +2775,15 @@ PY
     cp -f -- "$template_stage_oscar" "$cidata_mnt/stage-oscar.sh"
     cp -f -- "$template_unpack_bundle" "$cidata_mnt/oscar-unpack-bundle.py"
     cp -f -- "$template_oscar_wizard" "$cidata_mnt/oscar-wizard"
+    [[ -f $template_appliance_console ]] && cp -f -- "$template_appliance_console" "$cidata_mnt/oscar-appliance-console.py"
+    [[ -f $template_capture_failure ]] && cp -f -- "$template_capture_failure" "$cidata_mnt/oscar-capture-install-failure.sh"
+    [[ -f $template_installer_lib ]] && cp -f -- "$template_installer_lib" "$cidata_mnt/oscar-installer-lib.py"
+    if [[ -d $template_locales_dir ]]; then
+        mkdir -p "$cidata_mnt/locales"
+        cp -f -- "$template_locales_dir"/*.json "$cidata_mnt/locales/"
+    fi
+    printf '%s\n' "$target_lang_val" >"$cidata_mnt/site-language"
+    printf '%s\n' "$keyboard_layout_val" >"$cidata_mnt/site-keyboard"
     rm -rf "$cidata_mnt/.Spotlight-V100" "$cidata_mnt/.fseventsd" "$cidata_mnt/.Trashes" 2>/dev/null || true
     sync
     diskutil unmount "$cidata_mnt" >/dev/null
@@ -2599,6 +2814,15 @@ else
     cp -f -- "$template_stage_oscar" "$cidata_mnt/stage-oscar.sh"
     cp -f -- "$template_unpack_bundle" "$cidata_mnt/oscar-unpack-bundle.py"
     cp -f -- "$template_oscar_wizard" "$cidata_mnt/oscar-wizard"
+    [[ -f $template_appliance_console ]] && cp -f -- "$template_appliance_console" "$cidata_mnt/oscar-appliance-console.py"
+    [[ -f $template_capture_failure ]] && cp -f -- "$template_capture_failure" "$cidata_mnt/oscar-capture-install-failure.sh"
+    [[ -f $template_installer_lib ]] && cp -f -- "$template_installer_lib" "$cidata_mnt/oscar-installer-lib.py"
+    if [[ -d $template_locales_dir ]]; then
+        mkdir -p "$cidata_mnt/locales"
+        cp -f -- "$template_locales_dir"/*.json "$cidata_mnt/locales/"
+    fi
+    printf '%s\n' "$target_lang_val" >"$cidata_mnt/site-language"
+    printf '%s\n' "$keyboard_layout_val" >"$cidata_mnt/site-keyboard"
     sync
     umount "$cidata_mnt"
 
@@ -2698,8 +2922,13 @@ Generated UTC:   $(date -u +%Y-%m-%dT%H:%M:%SZ)
 Install Profile: $readme_profile_label
 Target Hostname: $hostname_val
 Admin Username:  $username_val
+Target Language: $target_lang_val (keyboard: $keyboard_layout_val, timezone: $timezone_val)
 ${readme_desktop_account_line:+$readme_desktop_account_line
 }
+Interactive 11-Language Handover Guide (Offline, Zero Passwords):
+  Open OSCAR-Handover-Guide.html on this USB drive in any browser to read
+  all setup and BIOS steps in any of OSCAR's 11 supported languages.
+
 How to Install on Bare-Metal Server / Workstation:
   1. Insert this USB drive into the target x86-64 machine (no internet needed).
   2. Power on and select this USB drive from the UEFI/BIOS One-Time Boot Menu.
@@ -2714,13 +2943,20 @@ Hardware Power Tip for 1-4 TB M.2 NVMe USB Backup Enclosures:
   USB-C dongle.
 EOF
 
+# Write zero-password 11-language Interactive Handover Guide HTML onto USB OSCAR_MEDIA
+if ! $no_handover_html && [[ -f $template_installer_lib && -d $template_locales_dir ]]; then
+    python3 -c 'import json,sys; print(json.dumps({"hostname":sys.argv[1],"installProfile":sys.argv[2],"username":sys.argv[3],"operatorUser":sys.argv[4],"targetLanguage":sys.argv[5],"keyboardLayout":sys.argv[6],"timezone":sys.argv[7],"autoInitOscar":(sys.argv[8]=="true"),"bundleName":sys.argv[9],"bundleSha256":sys.argv[10],"isoName":sys.argv[11],"lanesFile":sys.argv[12]}))' \
+        "$hostname_val" "$install_profile" "$username_val" "$operator_user_val" "$target_lang_val" "$keyboard_layout_val" "$timezone_val" "$auto_init_oscar" "$(basename -- "${offline_bundle:-}")" "$verified_bundle_sha" "$(basename -- "${iso_path:-}")" "$(basename -- "${lanes_file:-}")" \
+        | python3 "$template_installer_lib" render-handover-html --output "$media_mnt/OSCAR-Handover-Guide.html" >/dev/null || warn "Could not emit USB 11-language Handover Guide HTML"
+fi
+
 sync
 if [[ $host_os == Darwin ]]; then
     rm -rf "$media_mnt/.Spotlight-V100" "$media_mnt/.fseventsd" "$media_mnt/.Trashes" 2>/dev/null || true
     sync
     diskutil unmount "$media_mnt" >/dev/null
     if [[ -n $darwin_img_dev ]]; then
-        hdiutil detach "$darwin_img_dev" >/dev/null
+        darwin_detach_image "$darwin_img_dev"
         darwin_img_dev=''
     elif [[ -n ${real_dev:-} ]]; then
         diskutil eject "$real_dev" >/dev/null 2>&1 || diskutil unmountDisk force "$real_dev" >/dev/null 2>&1 || true
@@ -2740,11 +2976,39 @@ fi
 sync
 
 saved_one_sheet_pdf=''
+saved_handover_html=''
 if ! $no_one_sheet_pdf; then
     saved_one_sheet_pdf=${one_sheet_pdf_path:-$(resolve_default_one_sheet_pdf_path "$hostname_val")}
     target_sheet_desc="${output_image:-${real_dev:-$write_target}${dev_desc:+ ($dev_desc)}}"
     info "Generating printable Technician Handover One-Sheet PDF on local workstation (0600, never stored on USB)..."
     emit_one_sheet_pdf_from_state "$saved_one_sheet_pdf" "$target_sheet_desc" "$verified_bundle_sha" "${bundled_manuals_copied[@]+"${bundled_manuals_copied[@]}"}"
+fi
+if ! $no_handover_html && [[ -f $template_installer_lib && -d $template_locales_dir ]]; then
+    if [[ -n $handover_html_path ]]; then
+        saved_handover_html=$handover_html_path
+    elif [[ -n $saved_one_sheet_pdf ]]; then
+        saved_handover_html="${saved_one_sheet_pdf%.pdf}.html"
+    fi
+    if [[ -n $saved_handover_html ]]; then
+        info "Generating 11-language Interactive Handover Guide HTML on local workstation (0600, never stored on USB)..."
+        printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0%s\0' \
+            "$hostname_val" "$install_profile" "$username_val" "$operator_user_val" \
+            "$target_lang_val" "$keyboard_layout_val" "$timezone_val" "$auto_init_oscar" \
+            "$(basename -- "${offline_bundle:-}")" "$verified_bundle_sha" "$(basename -- "${iso_path:-}")" \
+            "$(basename -- "${lanes_file:-}")" "$linux_pw_for_sheet" "$oscar_web_pw_for_sheet" \
+            "$operator_pw_for_sheet" "$luks_passphrase" \
+            | python3 -c '
+import json, sys
+p = [x.decode("utf-8", "replace") for x in sys.stdin.buffer.read().split(b"\x00")]
+keys = ["hostname","installProfile","username","operatorUser","targetLanguage","keyboardLayout","timezone","autoInitOscar","bundleName","bundleSha256","isoName","lanesFile","linuxPasswordPlain","oscarWebPasswordPlain","operatorPasswordPlain","luksPassphrase"]
+obj = {k: (p[i] if i < len(p) else "") for i, k in enumerate(keys)}
+obj["autoInitOscar"] = (obj["autoInitOscar"] == "true")
+sys.stdout.write(json.dumps(obj))
+' | python3 "$template_installer_lib" render-handover-html --output "$saved_handover_html" --include-secrets >/dev/null || warn "Could not emit local 11-language Handover Guide HTML"
+        if [[ -n ${SUDO_USER:-} && ${SUDO_USER} != root && -f $saved_handover_html ]]; then
+            chown "${SUDO_USER}:" "$saved_handover_html" 2>/dev/null || true
+        fi
+    fi
 fi
 unset linux_pw_for_sheet operator_pw_for_sheet oscar_web_pw_for_sheet luks_passphrase
 
