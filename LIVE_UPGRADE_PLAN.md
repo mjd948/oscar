@@ -1658,3 +1658,60 @@ cd /opt/oscar/oscar-4.5.12-mjd948.1 && bash oscar.sh start
 ```
 Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.5.12-mjd948.1 dir
 and run `systemctl daemon-reload`.
+
+## Update to 4.5.18 (ORNL merge, nightly job): live deployment (2026-12-19)
+The live build before this was `/opt/oscar/oscar-4.5.17-mjd948.1` (tag `v4.5.17-mjd948.1`); `main` contains it in every
+repo. ORNL 4.5.18 (Gelato): shared Linux maintenance helper `dist/release/oscar-common.sh` with PID-owned
+continual-backup pause markers and 15 s self-healing of a stalled `oscar-continual-backup.timer` (plus 4 new
+`oscar-host-health.sh` timer fields); Windows PowerShell 5.1 `wsl.exe` stderr guard; bounded `MONTHLY_EVENTS` overlay
+defragmentation (threshold 256, settled age 7 days; osh-addons#54) with autovacuum invariant tests; viewer Custom
+Dashboards on `react-grid-layout` v2 plus Dependabot updates (oscar-viewer#186). No database DDL changes; no `.env`
+keys changed except `OSCAR_VERSION`.
+
+- **Pins:** parent `nightly/v4.5.18` `0989c9d` (merge of `v4.5.18`; only the modules/viewer submodule pointers
+  conflicted). `git merge` (git 2.47.3) again aborted with "Could not read 83ae5d59… (repository corrupt)" (a viewer
+  commit looked up in the modules repo), so the merge was recorded from `git merge-tree --write-tree main v4.5.18`
+  plus the five submodule pointers (`commit-tree` with parents `main` and `v4.5.18^{commit}`). osh-core `1a6b56b7`
+  unchanged (already contains ORNL's pin `f4ff3baf`; content identical), modules `ba952e95` (merge of ORNL
+  `1b4c5445`, clean), viewer `99eb2dbd` (merge of ORNL `b507e860`, clean), osh-addons `2e1934f3` and video-guides
+  `d2cf6272` = ORNL's pins. No silent loss: our own diff from ORNL (modules: the D5 `SharedReceiveDataTest`; viewer:
+  none; parent: 35 tool/doc files) is fully present after the merge.
+- **Release:** `oscar-4.5.18-mjd948.1.zip`, SHA-256 `cd06be0f4ac0b048…`.
+- **Checks:** viewer lint (= `tsc --noEmit`), 639/639 component tests (78 specs), build; phone contract check OK (7
+  tests); release metadata + 4 node tests; gradle modules/osh-core/RS-350/phone/PostGIS 1239 (21 skipped) with the
+  same 10 known failures as 4.5.17 (root-only `HostAdminBridgeAndServletTest > rejectsOversizedFilesAndCleansUpSecretsOnWriteFailure`,
+  7 root-only PostGIS, knock-ons `backgroundOperation…` and `readSessionPool…`, which pass alone). The tested Java
+  source is byte-identical to ORNL v4.5.18 except the extra D5 test. PostGIS tiered 108/108 (on `oscar-postgis:4.5.17`).
+- **Disk:** viewer `.next`/`node_modules`, Cypress/npm caches, build cache and the 4.5.8 zip removed before the
+  rehearsal (57.7 %); the rehearsal upgrade peaked at 64.9 %.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks, `MOBILE=""`):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.5.17-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video) | |
+| stop, snapshot, `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` | healthy on 4.5.18; disk peak 64.9 % | 6 s + 1 s (85 MB) + 101 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass (routes 30/30); storage-maintenance endpoint 200 | |
+| `/admin` (`admin-phone-check.mjs`, `SAVE=1`) | phone lane Edit shows Allowed Users / Silence Timeout, no host/port; save succeeds | |
+| server log | 0 ERROR, 0 "mutable and immutable", 0 restarts; occupancies recorded | |
+| rollback: stop, restore, start 4.5.17-mjd948.1 | healthy, new occupancies, 0 ERROR, 0 "mutable and immutable" | 6 s + 0 s + 54 s |
+
+**Live:** `/opt/oscar/oscar-4.5.18-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/`secrets/`/
+`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed; `-Xmx4g`, backups disabled, `OSCAR_GUI_UPDATE=disabled`,
+`OSCAR_KEEP_PRIOR_RELEASES=1` kept). New version, so no re-tagging. Images pre-built beside live. `config.json` saved
+to `/opt/oscar/snapshots/config.json.pre-v4.5.18-mjd948.1`. Site RS-350/D5 ports (10110/10111) refused beforehand.
+Outage 08:29:15–08:30:41 UTC (86 s): `oscar.sh stop` 6 s, snapshot `/opt/oscar/snapshots/pre-v4.5.18-mjd948.1` 14 s
+(1.3 GB), `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` 66 s. The upgrade re-pointed all five units itself; disk peak 62.9 %.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before (4 portal
+lanes online with video); `check-event-log-paging`, `check-gateway-routes` 30/30 and `archive verify` pass;
+0 ERROR lines, 0 "mutable and immutable"; `config.json` identical to the pre-upgrade copy.
+
+**Rollback** (only together with the snapshot; anything recorded on 4.5.18 since 08:30 is lost):
+```bash
+cd /opt/oscar/oscar-4.5.18-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.5.18-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.5.17-mjd948.1 && bash oscar.sh start
+```
+Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.5.17-mjd948.1 dir
+and run `systemctl daemon-reload`.
