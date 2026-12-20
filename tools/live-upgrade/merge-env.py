@@ -55,7 +55,7 @@ def main(env_path, example_path):
         out.append(line)
     with open(env_path, "w") as f:
         f.write("\n".join(out))
-    keys = lambda lines: {l.split("=", 1)[0] for l in lines if re.match(r"^[A-Z_]+=", l)}
+    keys = lambda lines: {l.split("=", 1)[0] for l in lines if re.match(r"^[A-Z][A-Z0-9_]*=", l)}
     print("OSCAR_VERSION=" + version)
     print("added Java flags:", " ".join(added) or "(none)")
     missing = sorted(keys(example) - keys(env))
