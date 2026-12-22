@@ -1837,3 +1837,66 @@ cd /opt/oscar/oscar-4.5.20-mjd948.1 && bash oscar.sh start
 ```
 Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.5.20-mjd948.1 dir
 and run `systemctl daemon-reload`.
+
+## Update to 4.5.24 (ORNL merge, nightly job): live deployment (2026-12-22)
+The live build before this was `/opt/oscar/oscar-4.5.21-mjd948.1` (tag `v4.5.21-mjd948.1`); `main` contains it in every
+repo (it was exactly `main`). ORNL 4.5.24 (Gelato) brings 4.5.22 and 4.5.23 with it, the three "Pre-Public-Test
+Modernization" tracks: 4.5.22 retires unused drivers (Kromek D5/D3S, proximity, z-wave, tstar, d5-occupancy,
+`tools/postgis-test`, `d5_mock.py`) and switches `settings.gradle` to an explicit project list (the phone driver is in
+it), JAXB 4 / OpenCSV 5.12 / TypeScript 7, CodeQL/SBOM/Trivy CI; 4.5.23 splits large storage, auth and viewer classes
+behind characterization tests (no behaviour change), fixes a wallboard Page-0 alarm race and `/lane-view` layout shift,
+hardens file parsers, keeps the TLS key (and phone SPKI pins) on `refresh-tls`, and adds opt-in SIEM syslog-over-TLS
+(off by default); 4.5.24 adds the native OSCAR Installer & Imager and the Go `oscar-ctl` helper. No database DDL
+changes; no `.env` keys changed except `OSCAR_VERSION`. Live has no D5 lane, so the D5 retirement removes nothing it uses.
+
+- **Pins:** parent `nightly/v4.5.24` (merge of `v4.5.24`; no file conflicts, only the three submodule pointers). Plain
+  `git merge` aborted on the usual "Could not read 83ae5d59… (repository corrupt)"; merging in a temporary
+  `git worktree` (submodules not checked out, so git just marks the pointers as conflicts) and setting them with
+  `git update-index --cacheinfo` worked first time. osh-core `512604d8` (merge of ORNL `ca2d8673`, clean), modules
+  `d1eda79c` (merge of ORNL `be2db1ec`, clean, plus a commit dropping our orphaned D5 `SharedReceiveDataTest`: ORNL deleted
+  the D5 driver around it), viewer `249a6bc5` (merge of ORNL `4416c797`, clean), osh-addons `6b13ae9d` and video-guides
+  `ab6d8113` = ORNL's pins. No silent loss: all 38 of our parent tool/doc files survive; the submodules now equal ORNL's
+  4.5.24 trees exactly (our fork-first work there was already upstream).
+- **Release:** `oscar-4.5.24-mjd948.1.zip`, SHA-256 `ba6724622c01297c…`. It does **not** contain ORNL's
+  `bin/oscar-ctl-*` binaries (built by ORNL's CI with Go; no Go toolchain here). `oscar.sh` falls back to
+  `oscar-setup.sh` for everything except `create-autoinstall-usb`/`image`, which need ORNL's official zip.
+- **Checks:** viewer lint (= `tsc --noEmit`), 647/647 component tests, build (bundle budget passes); phone contract
+  check OK (7 tests); release metadata + 4 node tests; gradle modules/osh-core/RS-350/phone/PostGIS 1294 with the same 10
+  known failures as 4.5.21 (root-only `HostAdminBridgeAndServletTest > rejectsOversizedFilesAndCleansUpSecretsOnWriteFailure`,
+  7 root-only PostGIS, knock-ons `backgroundOperation…` and `readSessionPool…`, which pass alone). PostGIS tiered
+  108/108 (on `oscar-postgis:4.5.21`). The D5 test blocks were dropped from the gradle list with the driver.
+- **Disk:** viewer `.next`/`node_modules`, Cypress/npm caches, build cache and the 4.5.18 zip removed before the
+  rehearsal (56.6 %); the rehearsal upgrade peaked at 64.6 %.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks, `MOBILE=""`):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.5.21-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video) | |
+| stop, snapshot, `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` | healthy on 4.5.24; disk peak 64.6 % | 6 s + 0 s (89 MB) + 130 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass (routes 30/30) | |
+| `/admin` (`admin-phone-check.mjs`, `SAVE=1`) | phone lane Edit shows no host/port; save succeeds | |
+| server log | 0 ERROR, 0 NPE, 0 "mutable and immutable", 0 restarts; occupancies recorded on all 4 portal lanes | |
+| rollback: stop, restore, start 4.5.21-mjd948.1 | healthy, new occupancies, 0 ERROR, 0 "mutable and immutable" | 6 s + 0 s + 54 s |
+
+**Live:** `/opt/oscar/oscar-4.5.24-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/`secrets/`/
+`tls/` copied, `merge-env.py` (only `OSCAR_VERSION` changed, no Java flags added, no missing keys; `-Xmx4g`, backups
+disabled, `OSCAR_GUI_UPDATE=disabled`, `OSCAR_KEEP_PRIOR_RELEASES=1` kept). New version, so no re-tagging. Images
+pre-built beside live. `config.json` saved to `/opt/oscar/snapshots/config.json.pre-v4.5.24-mjd948.1`. Site RS-350/D5
+ports (10110/10111) refused beforehand. Outage 08:28:00–08:29:35 UTC (95 s): `oscar.sh stop` 6 s, snapshot
+`/opt/oscar/snapshots/pre-v4.5.24-mjd948.1` 20 s (1.3 GB), `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` 69 s. The upgrade
+re-pointed all five units itself; disk peak 63.1 %.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before (4 portal
+lanes online with video); `check-event-log-paging`, `check-gateway-routes` 30/30 and `archive verify` pass;
+0 ERROR lines, 0 "mutable and immutable"; new occupancies on all 4 portal lanes; `config.json` identical to the
+pre-upgrade copy.
+
+**Rollback** (only together with the snapshot; anything recorded on 4.5.24 since 08:29 is lost):
+```bash
+cd /opt/oscar/oscar-4.5.24-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.5.24-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.5.21-mjd948.1 && bash oscar.sh start
+```
+Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.5.21-mjd948.1 dir
+and run `systemctl daemon-reload`.
