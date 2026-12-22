@@ -576,6 +576,20 @@ function checkCliSubcommandParity() {
         }
     }
 
+    // 2b. Native oscar-ctl dispatch commands in oscar.sh (create-autoinstall-usb + resolve_oscar_ctl block)
+    const shCtlCmds = new Set();
+    if (/if \[\[ \$\{1:-\} == create-autoinstall-usb \]\]; then[\s\S]*?exec "\$oscar_ctl_bin" image/.test(oscarSh)) {
+        shCtlCmds.add('create-autoinstall-usb');
+    }
+    const shCtlBlock = oscarSh.match(/if oscar_ctl_bin=\$\(resolve_oscar_ctl\); then([\s\S]*?)^\s*fi\b/m);
+    if (shCtlBlock) {
+        for (const m of shCtlBlock[1].matchAll(/^\s{8}([a-z0-9|-]+)\)/gm)) {
+            for (const cmd of m[1].split('|')) {
+                if (!cmd.startsWith('-') && cmd !== '*') shCtlCmds.add(cmd);
+            }
+        }
+    }
+
     // Check oscar.sh <-> oscar-setup.sh lockstep
     for (const cmd of setupShCmds) {
         if (!shMenuCmds.has(cmd)) {
@@ -590,9 +604,15 @@ function checkCliSubcommandParity() {
 
     // 3. Windows commands (oscar.bat dispatch + oscar-setup.ps1 ValidateSet)
     const winCmds = new Set();
-    for (const m of oscarBat.matchAll(/if \/I "%~1"=="([^"]+)"/g)) {
+    const batCtlCmds = new Set();
+    for (const m of oscarBat.matchAll(/if \/I "%~1"=="([^"]+)"(?:\s+goto\s+(\w+))?/g)) {
         const cmd = m[1].toLowerCase();
-        if (cmd !== '--menu') winCmds.add(cmd);
+        const target = (m[2] || '').toLowerCase();
+        if (cmd === '--menu') continue;
+        winCmds.add(cmd);
+        if (target === 'run_oscar_ctl' || (cmd === 'create-autoinstall-usb' && target === 'autoinstall_usb' && /:autoinstall_usb[\s\S]*?"%OSCAR_CTL%"/.test(oscarBat))) {
+            batCtlCmds.add(cmd);
+        }
     }
     const vsMatch = setupPs1.match(/\[ValidateSet\(([^)]+)\)\]\s*\r?\n\s*\[string\]\$Command/i)
         || setupPs1.match(/\[ValidateSet\(([^)]+)\)\]/);
@@ -604,8 +624,22 @@ function checkCliSubcommandParity() {
         winCmds.add(m[1].toLowerCase());
     }
 
+    // Native oscar-ctl dispatch lockstep (oscar.sh <-> oscar.bat)
+    for (const cmd of shCtlCmds) {
+        if (!batCtlCmds.has(cmd)) {
+            fail('cli-parity', `Native oscar-ctl subcommand "${cmd}" is dispatched in dist/release/oscar.sh but missing in dist/release/oscar.bat.`);
+        }
+    }
+    for (const cmd of batCtlCmds) {
+        if (!shCtlCmds.has(cmd)) {
+            fail('cli-parity', `Native oscar-ctl subcommand "${cmd}" is dispatched in dist/release/oscar.bat but missing in dist/release/oscar.sh.`);
+        }
+    }
+
+    const linuxAllCmds = new Set([...setupShCmds, ...shCtlCmds]);
+
     // Bidirectional parity check
-    for (const cmd of setupShCmds) {
+    for (const cmd of linuxAllCmds) {
         if (!LINUX_ONLY_SUBCOMMANDS.has(cmd) && !winCmds.has(cmd)) {
             fail(
                 'cli-parity',
@@ -615,7 +649,7 @@ function checkCliSubcommandParity() {
         }
     }
     for (const cmd of winCmds) {
-        if (!WINDOWS_ONLY_SUBCOMMANDS.has(cmd) && !setupShCmds.has(cmd)) {
+        if (!WINDOWS_ONLY_SUBCOMMANDS.has(cmd) && !linuxAllCmds.has(cmd)) {
             fail('cli-parity', `Subcommand "${cmd}" exists in Windows (oscar.bat/oscar-setup.ps1) but is missing in Linux (oscar.sh/oscar-setup.sh).`);
         }
     }
@@ -630,7 +664,7 @@ function checkCliSubcommandParity() {
         }
     }
 
-    const sharedCount = [...setupShCmds].filter((cmd) => winCmds.has(cmd)).length;
+    const sharedCount = [...linuxAllCmds].filter((cmd) => winCmds.has(cmd)).length;
     return { sharedCount, linuxOnlyCount: LINUX_ONLY_SUBCOMMANDS.size };
 }
 
@@ -842,7 +876,6 @@ function checkDiagnosticsMetricContract() {
 function checkZeroVaadinLegacy() {
     const gradleFiles = [
         path.join(repositoryRoot, 'build.gradle'),
-        path.join(repositoryRoot, 'tools/sensorhub-test/build.gradle'),
     ];
     for (const filePath of gradleFiles) {
         if (!fs.existsSync(filePath)) continue;
@@ -855,7 +888,15 @@ function checkZeroVaadinLegacy() {
     const retiredDirs = [
         path.join(repositoryRoot, 'include/osh-oakridge-modules/tools/sensorhub-webui-oscar'),
         path.join(repositoryRoot, 'include/osh-oakridge-modules/processing/sensorhub-process-occupancy'),
+        path.join(repositoryRoot, 'include/osh-oakridge-modules/processing/sensorhub-process-d5-occupancy'),
+        path.join(repositoryRoot, 'include/osh-oakridge-modules/sensors/sensorhub-driver-proximity'),
+        path.join(repositoryRoot, 'include/osh-oakridge-modules/sensors/sensorhub-driver-tstar'),
+        path.join(repositoryRoot, 'include/osh-oakridge-modules/sensors/sensorhub-driver-kromek-d3s'),
+        path.join(repositoryRoot, 'include/osh-oakridge-modules/sensors/sensorhub-driver-kromek-d5'),
+        path.join(repositoryRoot, 'include/osh-oakridge-modules/sensors/zwave'),
         path.join(repositoryRoot, 'include/osh-core/sensorhub-webui-core'),
+        path.join(repositoryRoot, 'tools/sensorhub-test'),
+        path.join(repositoryRoot, 'tools/postgis-test'),
     ];
     for (const retiredDir of retiredDirs) {
         if (fs.existsSync(retiredDir)) {
@@ -863,11 +904,19 @@ function checkZeroVaadinLegacy() {
         }
     }
 
+    const rootSettingsGradle = path.join(repositoryRoot, 'settings.gradle');
+    if (fs.existsSync(rootSettingsGradle)) {
+        const settingsSrc = fs.readFileSync(rootSettingsGradle, 'utf8');
+        if (/\bfileTree\s*\(/.test(settingsSrc)) {
+            fail('zero-vaadin', `${rel(rootSettingsGradle)} must use an explicit active subproject allowlist (no wildcard fileTree auto-discovery).`);
+        }
+    }
+
     const rootBuildGradle = path.join(repositoryRoot, 'build.gradle');
     if (fs.existsSync(rootBuildGradle)) {
         const rootBuildSrc = fs.readFileSync(rootBuildGradle, 'utf8');
-        if (/sensorhub-datastore-h2|sensorhub-service-video|sensorhub-driver-rtpcam|sensorhub-process-occupancy/i.test(rootBuildSrc)) {
-            fail('zero-vaadin', `${rel(rootBuildGradle)} still declares a retired runtime dependency (H2/video/rtpcam/legacy occupancy).`);
+        if (/sensorhub-datastore-h2|sensorhub-service-video|sensorhub-driver-rtpcam|sensorhub-process-occupancy|sensorhub-process-d5-occupancy|sensorhub-driver-proximity|sensorhub-driver-tstar|sensorhub-driver-kromek-d3s|sensorhub-driver-kromek-d5|sensorhub-zwave-/i.test(rootBuildSrc)) {
+            fail('zero-vaadin', `${rel(rootBuildGradle)} still declares a retired runtime dependency.`);
         }
     }
 

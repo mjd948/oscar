@@ -595,9 +595,18 @@ pass "staging-50-lane-certification.yml and release.yml YAML + H-12/M-5 guards v
 echo "--- [M-4, M-7, M-8] USB hardening, PBKDF2-SHA256, and config.json 0600 ---"
 m4_dir="$work_dir/m4"
 mkdir -p "$m4_dir"
+m4_oscar_ctl="${OSCAR_CTL_BIN:-}"
+if [[ -z $m4_oscar_ctl ]]; then
+    m4_go=$(command -v go || true)
+    [[ -z $m4_go && -x "$HOME/.local/go/bin/go" ]] && m4_go="$HOME/.local/go/bin/go"
+    [[ -z $m4_go && -x /usr/local/go/bin/go ]] && m4_go="/usr/local/go/bin/go"
+    [[ -n $m4_go ]] || fail "M-4: go toolchain not found and OSCAR_CTL_BIN not set"
+    m4_oscar_ctl="$m4_dir/oscar-ctl"
+    (cd "$repo_root/oscar-ctl" && CGO_ENABLED=0 "$m4_go" build -trimpath -o "$m4_oscar_ctl" ./cmd/oscar-ctl)
+fi
 # 7a. SSH key with quotes/backslashes produces valid YAML
 printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest "quoted\\comment" user@host\n' >"$m4_dir/quoted.pub"
-bash "$repo_root/dist/release/ubuntu/create-autoinstall-usb.sh" \
+"$m4_oscar_ctl" image \
     --hostname m4-host --username siteadmin --ssh-key-file "$m4_dir/quoted.pub" \
     --render-user-data-only "$m4_dir/user-data.yaml" >/dev/null
 python3 - "$m4_dir/user-data.yaml" <<'PY'
@@ -614,7 +623,7 @@ pass "SSH key YAML escaping and random per-USB password verified"
 m4_pdf_sentinel="$m4_dir/pdf-sentinel.txt"
 printf 'UNTOUCHED-PDF-TARGET\n' >"$m4_pdf_sentinel"
 ln -s "$m4_pdf_sentinel" "$m4_dir/handover.pdf"
-bash "$repo_root/dist/release/ubuntu/create-autoinstall-usb.sh" \
+"$m4_oscar_ctl" image \
     --hostname m4-host --username siteadmin \
     --render-one-sheet-pdf-only "$m4_dir/handover.pdf" >/dev/null
 [[ $(cat "$m4_pdf_sentinel") == 'UNTOUCHED-PDF-TARGET' ]] || fail "M-4: PDF writer followed symlink into sentinel!"
@@ -889,6 +898,10 @@ run_setup_tls() {
     PATH="$tls_bin:$PATH" bash "$tls_deploy/oscar-setup.sh" "$@"
 }
 
+cert_spki_sha256() {
+    openssl x509 -in "$1" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64
+}
+
 # 9a. --certificate without --tls-mode import fails fast without touching .env or tls/
 cp -f "$tls_ca/valid-ca.crt" "$tls_deploy/tls/server.crt"
 cp -f "$tls_ca/valid-ca.key" "$tls_deploy/tls/server.key"
@@ -896,6 +909,18 @@ if run_setup_tls refresh-tls --certificate "$tls_ca/import-ca.crt" --private-key
     fail "TLS: --certificate without --tls-mode import was not rejected"
 fi
 pass "TLS: --certificate/--private-key without --tls-mode import rejected fail-fast"
+
+# 9a-rotate. --rotate-key with --tls-mode import fails fast without touching .env or tls/
+before_crt_sha=$(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}')
+before_key_sha=$(sha256sum "$tls_deploy/tls/server.key" | awk '{print $1}')
+before_env_sha=$(sha256sum "$tls_deploy/.env" | awk '{print $1}')
+if run_setup_tls refresh-tls --tls-mode import --rotate-key --certificate "$tls_ca/import-ca.crt" --private-key "$tls_ca/import-ca.key" --no-auto-network-sans --skip-hosts-entry >/dev/null 2>&1; then
+    fail "TLS: --rotate-key with --tls-mode import was not rejected"
+fi
+[[ $(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}') == "$before_crt_sha" ]] || fail "TLS: --rotate-key --tls-mode import mutated server.crt"
+[[ $(sha256sum "$tls_deploy/tls/server.key" | awk '{print $1}') == "$before_key_sha" ]] || fail "TLS: --rotate-key --tls-mode import mutated server.key"
+[[ $(sha256sum "$tls_deploy/.env" | awk '{print $1}') == "$before_env_sha" ]] || fail "TLS: --rotate-key --tls-mode import mutated .env"
+pass "TLS: --rotate-key with --tls-mode import rejected fail-fast without mutating .env or tls/"
 
 # 9b. Valid CA-issued cert preserved untouched, single docker invocation, warns on uncovered SAN, .env NOT mutated!
 : >"$tls_docker_log"
@@ -962,15 +987,37 @@ openssl x509 -in "$tls_deploy/tls/local-ca.crt" -noout -ext basicConstraints | g
 grep -Fxq 'OSCAR_HOSTNAME=reverted-self.local' "$tls_deploy/.env" || fail "TLS: explicit --tls-mode self-signed did not update OSCAR_HOSTNAME"
 pass "TLS: explicit --tls-mode self-signed generates 2-tier Local Root CA (0600 key) + CA:FALSE leaf and updates .env"
 
-# 9h. 2-tier self-signed cert refreshes cleanly without --tls-mode flag and preserves Local Root CA
+# 9h. 2-tier self-signed cert refreshes cleanly without --tls-mode flag and preserves Local Root CA, server.key, leaf SPKI SHA-256, and server.crt inode
 before_self_sha=$(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}')
+before_self_ino=$(stat -c '%i' "$tls_deploy/tls/server.crt")
+before_key_sha=$(sha256sum "$tls_deploy/tls/server.key" | awk '{print $1}')
+before_spki_sha=$(cert_spki_sha256 "$tls_deploy/tls/server.crt")
 before_ca_sha=$(sha256sum "$tls_deploy/tls/local-ca.crt" | awk '{print $1}')
 run_setup_tls refresh-tls --hostname refreshed-self.local --no-auto-network-sans --skip-hosts-entry >/dev/null
 [[ $(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}') != "$before_self_sha" ]] || fail "TLS: self-signed cert was not refreshed"
+[[ $(stat -c '%i' "$tls_deploy/tls/server.crt") == "$before_self_ino" ]] || fail "TLS: planned refresh-tls replaced server.crt inode instead of updating in-place"
+[[ $(sha256sum "$tls_deploy/tls/server.key" | awk '{print $1}') == "$before_key_sha" ]] || fail "TLS: planned refresh-tls rotated server.key unexpectedly"
+[[ $(cert_spki_sha256 "$tls_deploy/tls/server.crt") == "$before_spki_sha" ]] || fail "TLS: planned refresh-tls changed leaf SPKI SHA-256"
 [[ $(sha256sum "$tls_deploy/tls/local-ca.crt" | awk '{print $1}') == "$before_ca_sha" ]] || fail "TLS: refresh-tls rotated valid local-ca.crt unnecessarily"
 openssl verify -CAfile "$tls_deploy/tls/local-ca.crt" "$tls_deploy/tls/server.crt" >/dev/null || fail "TLS: refreshed server.crt failed verification against reused local-ca.crt"
 grep -Fxq 'OSCAR_HOSTNAME=refreshed-self.local' "$tls_deploy/.env" || fail "TLS: self-signed refresh did not update OSCAR_HOSTNAME"
-pass "TLS: existing 2-tier self-signed cert refreshes normally without --tls-mode and reuses Local Root CA"
+pass "TLS: planned refresh-tls renews self-signed cert in-place while preserving Local Root CA, server.key, and leaf SPKI SHA-256"
+
+# 9h-rotate. --rotate-key rotates server.key and leaf SPKI SHA-256 while still reusing valid Local Root CA
+before_rot_crt_sha=$(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}')
+before_rot_ino=$(stat -c '%i' "$tls_deploy/tls/server.crt")
+before_rot_key_sha=$(sha256sum "$tls_deploy/tls/server.key" | awk '{print $1}')
+before_rot_spki_sha=$(cert_spki_sha256 "$tls_deploy/tls/server.crt")
+before_rot_ca_sha=$(sha256sum "$tls_deploy/tls/local-ca.crt" | awk '{print $1}')
+run_setup_tls refresh-tls --hostname rotated-self.local --rotate-key --no-auto-network-sans --skip-hosts-entry >/dev/null
+[[ $(sha256sum "$tls_deploy/tls/server.crt" | awk '{print $1}') != "$before_rot_crt_sha" ]] || fail "TLS: --rotate-key did not refresh server.crt"
+[[ $(stat -c '%i' "$tls_deploy/tls/server.crt") == "$before_rot_ino" ]] || fail "TLS: --rotate-key replaced server.crt inode instead of updating in-place"
+[[ $(sha256sum "$tls_deploy/tls/server.key" | awk '{print $1}') != "$before_rot_key_sha" ]] || fail "TLS: --rotate-key did not rotate server.key"
+[[ $(cert_spki_sha256 "$tls_deploy/tls/server.crt") != "$before_rot_spki_sha" ]] || fail "TLS: --rotate-key did not rotate leaf SPKI SHA-256"
+[[ $(sha256sum "$tls_deploy/tls/local-ca.crt" | awk '{print $1}') == "$before_rot_ca_sha" ]] || fail "TLS: --rotate-key rotated valid local-ca.crt unnecessarily"
+openssl verify -CAfile "$tls_deploy/tls/local-ca.crt" "$tls_deploy/tls/server.crt" >/dev/null || fail "TLS: --rotate-key server.crt failed verification against reused local-ca.crt"
+grep -Fxq 'OSCAR_HOSTNAME=rotated-self.local' "$tls_deploy/.env" || fail "TLS: --rotate-key did not update OSCAR_HOSTNAME"
+pass "TLS: refresh-tls --rotate-key rotates server.key and leaf SPKI SHA-256 while reusing Local Root CA"
 
 # 9i. initialize_tls (init re-run) refuses to silently delete expired CA-issued cert, but regenerates expired self-signed cert
 cp -f "$tls_ca/expired-ca.crt" "$tls_deploy/tls/server.crt"
@@ -994,6 +1041,8 @@ cmp -s "$tls_ca/expired-ca.crt" "$tls_deploy/tls/server.crt" || fail "TLS: initi
 
 cp -f "$tls_ca/expired-self.crt" "$tls_deploy/tls/server.crt"
 cp -f "$tls_ca/self.key" "$tls_deploy/tls/server.key"
+before_exp_key_sha=$(sha256sum "$tls_deploy/tls/server.key" | awk '{print $1}')
+before_exp_spki_sha=$(cert_spki_sha256 "$tls_deploy/tls/server.crt")
 PATH="$tls_bin:$PATH" bash -euo pipefail -c '
     script_dir=$1
     tls_mode=self-signed
@@ -1008,7 +1057,9 @@ PATH="$tls_bin:$PATH" bash -euo pipefail -c '
     initialize_tls oscar-site.local
 ' _ "$tls_deploy" "$tls_deploy/oscar-setup.sh" >/dev/null
 openssl x509 -in "$tls_deploy/tls/server.crt" -noout -checkend 0 >/dev/null 2>&1 || fail "TLS: initialize_tls did not regenerate expired self-signed cert"
-pass "TLS: initialize_tls protects expired CA-issued certs while regenerating expired self-signed certs"
+[[ $(sha256sum "$tls_deploy/tls/server.key" | awk '{print $1}') == "$before_exp_key_sha" ]] || fail "TLS: initialize_tls unexpectedly rotated server.key on expired self-signed renewal"
+[[ $(cert_spki_sha256 "$tls_deploy/tls/server.crt") == "$before_exp_spki_sha" ]] || fail "TLS: initialize_tls changed leaf SPKI SHA-256 on expired self-signed renewal"
+pass "TLS: initialize_tls protects expired CA-issued certs while renewing expired self-signed certs with SPKI continuity"
 
 # ------------------------------------------------------------------------------
 # 10. Year-10 O(N) batched archive_verify & audit_archive_filesystem

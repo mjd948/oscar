@@ -2,7 +2,7 @@ apply from: gradle.oshCoreDir + '/common.gradle'
 description = ''
 
 allprojects {
-    version = "4.5.21"
+    version = "4.5.24"
 }
 
 subprojects {
@@ -26,17 +26,14 @@ dependencies {
 
     // FROM OSH-OAKRIDGE-MODULES
     // Drivers
-    implementation project(':sensorhub-driver-kromek-d3s')
     implementation project(':sensorhub-driver-rs350')
     implementation project(':sensorhub-driver-rapiscan')
     implementation project(':sensorhub-driver-aspect')
-    implementation project(':sensorhub-driver-kromek-d5')
     implementation project(':sensorhub-driver-phone')
 
     // Processes
     implementation project(':sensorhub-process-ocr')
     implementation project(':sensorhub-process-rs350-occupancy')
-    implementation project(':sensorhub-process-d5-occupancy')
 
     // Additional Modules
     implementation project(':sensorhub-system-lane')
@@ -81,6 +78,7 @@ distributions{
                 }
                 from('docs') {
                     include 'RELEASE_NOTES_AND_UPGRADE_GUIDE.md'
+                    include 'archive/RELEASE_NOTES_v3_v4_4.md'
                     include 'VIDEO_GUIDES.md'
                     include 'EML_INTEGRATION.md'
                     include 'LIVE_VIDEO.md'
@@ -161,6 +159,7 @@ distributions{
                 }
                 from('docs') {
                     include 'RELEASE_NOTES_AND_UPGRADE_GUIDE.md'
+                    include 'archive/RELEASE_NOTES_v3_v4_4.md'
                     include 'VIDEO_GUIDES.md'
                     include 'EML_INTEGRATION.md'
                     include 'LIVE_VIDEO.md'
@@ -369,18 +368,8 @@ distributions{
                 include 'ubuntu/README.md'
                 include 'ubuntu/site-network.example.env'
                 include 'ubuntu/ansible-site-hosts.yml'
-                include 'ubuntu/Install-OSCAR.bat'
-                include 'ubuntu/Install-OSCAR.command'
-                include 'ubuntu/Install-OSCAR.sh'
                 include 'ubuntu/oscar-installer-lib.py'
-                include 'ubuntu/oscar-installer-server.py'
-                include 'ubuntu/oscar-installer-win.ps1'
-                include 'ubuntu/oscar-installer-win-lib.ps1'
-                include 'ubuntu/installer-ui/index.html'
                 include 'ubuntu/locales/*.json'
-                include 'ubuntu/create-autoinstall-usb.bat'
-                include 'ubuntu/create-autoinstall-usb.sh'
-                include 'ubuntu/create-autoinstall-usb.ps1'
                 include 'ubuntu/oscar-firstboot-wizard.sh'
                 include 'ubuntu/autoinstall/user-data.yaml'
                 include 'ubuntu/autoinstall/meta-data'
@@ -405,11 +394,22 @@ distributions{
                 filesMatching(['DEPLOYMENT.md', 'QUICKSTART.md']) {
                     filter { line -> line.replace('../../docs/', 'documentation/') }
                 }
-                filesMatching(['**/*.sh', '**/*.command', 'oscar-academy-agent.py', 'ubuntu/oscar-installer-lib.py', 'ubuntu/oscar-installer-server.py', 'ubuntu/autoinstall/oscar-unpack-bundle.py', 'ubuntu/autoinstall/oscar-appliance-console.py', 'ubuntu/autoinstall/oscar-wizard']) {
+                filesMatching(['**/*.sh', 'oscar-academy-agent.py', 'ubuntu/oscar-installer-lib.py', 'ubuntu/autoinstall/oscar-unpack-bundle.py', 'ubuntu/autoinstall/oscar-appliance-console.py', 'ubuntu/autoinstall/oscar-wizard']) {
                     // Preserve desktop/terminal launchability in the release ZIP,
                     // even when the archive is assembled on Windows.
                     permissions {
                         unix('0755')
+                    }
+                }
+            }
+            // Pre-built static cross-platform oscar-ctl host binaries (staged by CI or local build)
+            into('bin') {
+                from('build/oscar-ctl/bin') {
+                    include 'oscar-ctl-*'
+                    filesMatching('oscar-ctl-*') {
+                        permissions {
+                            unix('0755')
+                        }
                     }
                 }
             }

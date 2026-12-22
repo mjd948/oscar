@@ -123,11 +123,8 @@ const expected = [
     'oscar-storage.sh', 'oscar-storage.ps1', 'oscar-usb-backup.sh', 'oscar-usb-backup.ps1', 'oscar-usb-backup-engine.sh',
     'configure-ubuntu-host.sh', 'configure-windows-host.ps1', 'oscar-windows-runtime.ps1', 'oscar-migrate-wsl.ps1', 'oscar-maintenance-gui.ps1', 'validate-storage-archive.sh',
     'ubuntu/README.md', 'ubuntu/site-network.example.env', 'ubuntu/ansible-site-hosts.yml',
-    'ubuntu/Install-OSCAR.bat', 'ubuntu/Install-OSCAR.command', 'ubuntu/Install-OSCAR.sh',
-    'ubuntu/oscar-installer-lib.py', 'ubuntu/oscar-installer-server.py',
-    'ubuntu/oscar-installer-win.ps1', 'ubuntu/oscar-installer-win-lib.ps1',
-    'ubuntu/installer-ui/index.html', 'ubuntu/locales/index.json', 'ubuntu/locales/en.json',
-    'ubuntu/create-autoinstall-usb.bat', 'ubuntu/create-autoinstall-usb.sh', 'ubuntu/create-autoinstall-usb.ps1', 'ubuntu/oscar-firstboot-wizard.sh',
+    'ubuntu/oscar-installer-lib.py', 'ubuntu/locales/index.json', 'ubuntu/locales/en.json',
+    'ubuntu/oscar-firstboot-wizard.sh',
     'ubuntu/autoinstall/user-data.yaml', 'ubuntu/autoinstall/meta-data',
     'ubuntu/autoinstall/stage-oscar.sh', 'ubuntu/autoinstall/oscar-unpack-bundle.py', 'ubuntu/autoinstall/oscar-wizard',
     'ubuntu/autoinstall/oscar-appliance-console.py', 'ubuntu/autoinstall/oscar-capture-install-failure.sh',
@@ -454,7 +451,7 @@ const forbidden = [
     /(^|\/)(?:CMU_metric\.csv|featureBuilderVM250\.xml|vm250Transform\.xml|vm250LaneConfigurations\.csv|vm250LaneDatabase\.xml|vm250Queries\.bak|vm250RecordDatabase\.xml|vm250RecordManipulator\.xml|vm250StandardFeatureExtractor\.xml|vm250VehicleClassifier\.xml\.gz|vm250Analysis\.xml|(?:multi_site|uber_SSL_model)_(?:un)?collimated\.txt)$/i,
     /(^|\/)osh-node-oscar\/config(?:\/|$)/,
     /(^|\/)eml-plugin(?:\/|$)/,
-    /(^|\/)osh-node-oscar\/lib\/(?:vaadin|gwt|atmosphere|sensorhub-webui-|sensorhub-datastore-h2|sensorhub-service-video|sensorhub-process-occupancy|sensorhub-driver-rtpcam|isoparser|mp4parser)[^/]*\.jar$/i,
+    /(^|\/)osh-node-oscar\/lib\/(?:vaadin|gwt|atmosphere|sensorhub-webui-|sensorhub-datastore-h2|sensorhub-service-video|sensorhub-process-occupancy|sensorhub-process-d5-occupancy|sensorhub-driver-rtpcam|sensorhub-driver-proximity|sensorhub-driver-tstar|sensorhub-driver-kromek-d3s|sensorhub-driver-kromek-d5|sensorhub-zwave-|sensorhub-driver-homseer-|sensorhub-driver-wadwaz-|sensorhub-driver-wapirz-|sensorhub-driver-zooz-|sensorhub-driver-zw100-|pi4j-core|jSerialComm|isoparser|mp4parser)[^/]*\.jar$/i,
 ];
 const allowedOfflineFiles = new Set(['offline-images.tar', 'SHA256SUMS']);
 for (const relative of files) {
