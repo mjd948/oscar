@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -84,9 +86,15 @@ func TestCLIInteractiveMenuREPL(t *testing.T) {
 }
 
 func TestCLIRefreshTLSAndHostAdminTLSRefreshWiring(t *testing.T) {
+	t.Setenv("OSCAR_LIFECYCLE_ALLOW_NONROOT", "1")
+	t.Setenv("OSCAR_LIFECYCLE_ALLOW_DARWIN", "1")
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("services:\n  oscar: {}\n  gateway: {}\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, ".env"), []byte("OSCAR_VERSION=4.5.24\nOSCAR_HOSTNAME=oscar-gate.local\nOSCAR_HTTPS_PORT=443\nOSCAR_BACKUP_MODE=disabled\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, ".env"), []byte("OSCAR_VERSION=4.5.24\nOSCAR_DEPLOYMENT_ID=11111111-2222-4333-8444-555555555555\nOSCAR_HOSTNAME=oscar-gate.local\nOSCAR_HTTPS_PORT=443\nOSCAR_BACKUP_MODE=disabled\n"), 0o600)
+	_ = os.MkdirAll(filepath.Join(dir, "secrets"), 0o700)
+	_ = os.WriteFile(filepath.Join(dir, "secrets", "oscar-admin-password.txt"), []byte("admin-pw\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "secrets", "oscar-db-password.txt"), []byte("db-pw\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "secrets", "postgres-bootstrap-password.txt"), []byte("pg-pw\n"), 0o600)
 
 	// Seed 2-tier PKI
 	tlsDir := filepath.Join(dir, "tls")
@@ -122,7 +130,7 @@ func TestCLIRefreshTLSAndHostAdminTLSRefreshWiring(t *testing.T) {
 		t.Fatalf("CLI planned refresh-tls broke SPKI continuity: %+v", cliRes)
 	}
 
-	// 3. Real hostadmin broker wired via buildHostAdminExecutor executes lifecycle.Manager.RefreshTLS
+	// 3. Real hostadmin broker with DefaultExecutor executes lifecycle.Manager.RefreshTLS
 	mgr, err := lifecycle.NewManager(dir, oscarRt.BackendNativeDocker)
 	if err != nil {
 		t.Fatal(err)
@@ -141,36 +149,28 @@ func TestCLIRefreshTLSAndHostAdminTLSRefreshWiring(t *testing.T) {
 	_ = os.WriteFile(mgr.HostsFilePath, []byte("127.0.0.1 localhost\n"), 0o644)
 	mgr.FirefoxPoliciesDir = filepath.Join(t.TempDir(), "firefox-policies")
 
-	broker := hostadmin.NewBroker(dir, "4.5.24", buildHostAdminExecutor(dir, mgr))
-	reqDir := filepath.Join(dir, "host-ipc", "host-admin-control", "requests")
-	_ = os.MkdirAll(reqDir, 0o755)
+	ctrlDir := filepath.Join(dir, "host-ipc", "host-admin-control")
+	_ = os.MkdirAll(ctrlDir, 0o755)
+	broker := hostadmin.NewBroker(dir, "4.5.24", mgr.Runner, mgr, nil)
+	broker.ControlDir = ctrlDir
+	broker.LockPath = filepath.Join(t.TempDir(), "ha.lock")
 
 	// 3a. Valid Viewer `sanList` request preserves SPKI and adds requested SANs
 	reqID1 := "aaaaaaaa-bbbb-4ccc-8ddd-111111111111"
-	req1, _ := json.Marshal(hostadmin.Request{
-		RequestID:   reqID1,
-		Action:      "tls-refresh",
-		RequestedBy: "admin",
-		Params:      map[string]any{"sanList": []string{"oscar-site.example.org", "192.0.2.10"}},
+	req1, _ := json.Marshal(map[string]any{
+		"schemaVersion":  1,
+		"requestId":      reqID1,
+		"action":         "tls-refresh",
+		"requestedBy":    "admin",
+		"requestedAtUtc": "2026-12-22T10:00:00Z",
+		"params":         map[string]any{"sanList": []string{"oscar-site.example.org", "192.0.2.10"}},
 	})
-	_ = os.WriteFile(filepath.Join(reqDir, reqID1+".json"), req1, 0o644)
-
-	// 3b. Invalid SAN injection request is rejected
-	reqID2 := "bbbbbbbb-cccc-4ddd-8eee-222222222222"
-	req2, _ := json.Marshal(hostadmin.Request{
-		RequestID:   reqID2,
-		Action:      "tls-refresh",
-		RequestedBy: "admin",
-		Params:      map[string]any{"sanList": []string{"ok.local", "; rm -rf /"}},
-	})
-	_ = os.WriteFile(filepath.Join(reqDir, reqID2+".json"), req2, 0o644)
-
-	n, err := broker.ProcessOnce(context.Background())
-	if err != nil || n != 2 {
-		t.Fatalf("ProcessOnce returned n=%d err=%v", n, err)
+	_ = os.WriteFile(filepath.Join(ctrlDir, "request.json"), req1, 0o644)
+	if processed, err := broker.ProcessOnce(context.Background(), true); err != nil || !processed {
+		t.Fatalf("ProcessOnce(1) returned processed=%v err=%v", processed, err)
 	}
 
-	rawRes1, err := os.ReadFile(filepath.Join(dir, "host-ipc", "host-admin-control", "results", reqID1+".json"))
+	rawRes1, err := os.ReadFile(filepath.Join(ctrlDir, "results", reqID1+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,11 +178,8 @@ func TestCLIRefreshTLSAndHostAdminTLSRefreshWiring(t *testing.T) {
 	if err := json.Unmarshal(rawRes1, &tr1); err != nil {
 		t.Fatal(err)
 	}
-	if tr1.State != "succeeded" || tr1.ExitCode != 0 {
-		t.Fatalf("expected succeeded tls-refresh result, got %+v", tr1)
-	}
-	if strings.Contains(tr1.Output, "dispatched tls-refresh") {
-		t.Fatalf("tls-refresh returned stub output instead of executing RefreshTLS: %s", tr1.Output)
+	if tr1.State != hostadmin.StateSucceeded || tr1.ExitCode == nil || *tr1.ExitCode != 0 {
+		t.Fatalf("expected SUCCEEDED tls-refresh result, got %+v", tr1)
 	}
 	if tr1.Data["spkiSha256"] != initial.SPKISHA256Base64 {
 		t.Fatalf("hostadmin tls-refresh broke SPKI continuity: got %v want %s", tr1.Data["spkiSha256"], initial.SPKISHA256Base64)
@@ -204,33 +201,59 @@ func TestCLIRefreshTLSAndHostAdminTLSRefreshWiring(t *testing.T) {
 		t.Fatalf("expected hostadmin tls-refresh to force-recreate gateway, got %v", composeCalls)
 	}
 
-	rawRes2, err := os.ReadFile(filepath.Join(dir, "host-ipc", "host-admin-control", "results", reqID2+".json"))
+	// 3b. Invalid SAN injection request is rejected (state=FAILED, exitCode=2, data.rejected=true)
+	reqID2 := "bbbbbbbb-cccc-4ddd-8eee-222222222222"
+	req2, _ := json.Marshal(map[string]any{
+		"schemaVersion":  1,
+		"requestId":      reqID2,
+		"action":         "tls-refresh",
+		"requestedBy":    "admin",
+		"requestedAtUtc": "2026-12-22T10:00:01Z",
+		"params":         map[string]any{"sanList": []string{"ok.local", "; rm -rf /"}},
+	})
+	_ = os.WriteFile(filepath.Join(ctrlDir, "request.json"), req2, 0o644)
+	if processed, err := broker.ProcessOnce(context.Background(), true); err != nil || !processed {
+		t.Fatalf("ProcessOnce(2) returned processed=%v err=%v", processed, err)
+	}
+	rawRes2, err := os.ReadFile(filepath.Join(ctrlDir, "results", reqID2+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var tr2 hostadmin.TaskResult
 	_ = json.Unmarshal(rawRes2, &tr2)
-	if tr2.State != "rejected" || tr2.ExitCode != 2 {
-		t.Fatalf("expected malicious sanList to be rejected (exitCode=2), got %+v", tr2)
+	if tr2.State != hostadmin.StateFailed || tr2.ExitCode == nil || *tr2.ExitCode != 2 || tr2.Data["rejected"] != true {
+		t.Fatalf("expected malicious sanList to be rejected (FAILED, exitCode=2), got %+v", tr2)
 	}
 
-	// 3c. rotateKey=true through hostadmin rotates leaf SPKI
+	// 3c. Security boundary: rotateKey / extraSans are strictly REFUSED over browser bridge
 	reqID3 := "cccccccc-dddd-4eee-8fff-333333333333"
-	req3, _ := json.Marshal(hostadmin.Request{
-		RequestID:   reqID3,
-		Action:      "tls-refresh",
-		RequestedBy: "admin",
-		Params:      map[string]any{"extraSans": []string{"rotated.local"}, "rotateKey": true},
+	req3, _ := json.Marshal(map[string]any{
+		"schemaVersion":  1,
+		"requestId":      reqID3,
+		"action":         "tls-refresh",
+		"requestedBy":    "admin",
+		"requestedAtUtc": "2026-12-22T10:00:02Z",
+		"params":         map[string]any{"extraSans": []string{"rotated.local"}, "rotateKey": true},
 	})
-	_ = os.WriteFile(filepath.Join(reqDir, reqID3+".json"), req3, 0o644)
-	if n, err := broker.ProcessOnce(context.Background()); err != nil || n != 1 {
-		t.Fatalf("ProcessOnce rotateKey returned n=%d err=%v", n, err)
+	_ = os.WriteFile(filepath.Join(ctrlDir, "request.json"), req3, 0o644)
+	if processed, err := broker.ProcessOnce(context.Background(), true); err != nil || !processed {
+		t.Fatalf("ProcessOnce(3) returned processed=%v err=%v", processed, err)
 	}
-	rawRes3, _ := os.ReadFile(filepath.Join(dir, "host-ipc", "host-admin-control", "results", reqID3+".json"))
+	rawRes3, _ := os.ReadFile(filepath.Join(ctrlDir, "results", reqID3+".json"))
 	var tr3 hostadmin.TaskResult
 	_ = json.Unmarshal(rawRes3, &tr3)
-	if tr3.State != "succeeded" || tr3.Data["spkiSha256"] == initial.SPKISHA256Base64 {
-		t.Fatalf("expected rotateKey=true via hostadmin to rotate leaf SPKI, got %+v", tr3)
+	if tr3.State != hostadmin.StateFailed || tr3.ExitCode == nil || *tr3.ExitCode != 2 || tr3.Data["rejected"] != true {
+		t.Fatalf("expected rotateKey/extraSans over browser bridge to be rejected, got %+v", tr3)
+	}
+	// Verify CLI `host-admin status --json` reads the published status.json cleanly
+	t.Setenv("OSCAR_HOST_ADMIN_CONTROL_DIR", ctrlDir)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"host-admin", "status", "--dir", dir, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("host-admin status --json failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"oscarVersion": "4.5.24"`) || !strings.Contains(out.String(), reqID1) {
+		t.Fatalf("unexpected host-admin status --json output:\n%s", out.String())
 	}
 }
 
@@ -302,17 +325,10 @@ func TestAllUnportedTier2CommandsFailClosed(t *testing.T) {
 	cases := [][]string{
 		{"init"},
 		{"upgrade"},
-		{"check"},
 		{"host-check"},
 		{"verify"},
 		{"start"},
-		{"stop"},
 		{"restart"},
-		{"status"},
-		{"logs"},
-		{"reset-admin-password"},
-		{"support-bundle"},
-		{"site-reference"},
 		{"backup"},
 		{"backup-verify", "20261222T000000Z"},
 		{"restore"},
@@ -327,22 +343,21 @@ func TestAllUnportedTier2CommandsFailClosed(t *testing.T) {
 		{"usb-backup", "mode", "continual"},
 		{"usb-backup", "verify"},
 		{"continual-backup", "status"},
-		{"ups", "status"},
-		{"ups", "simulate", "-State", "ON_BATTERY"},
-		{"ups", "shutdown", "-DryRun"},
-		{"host-health", "snapshot"},
-		{"host-health", "status"},
-		{"host-admin", "status"},
-		{"host-admin", "process-once"},
-		{"update", "check"},
-		{"update", "apply", "--dry-run"},
-		{"self-update", "check"},
+		{"ups", "install-agent"},
+		{"ups", "remove-agent"},
+		{"host-health", "install"},
+		{"host-health", "uninstall"},
+		{"host-admin", "install-agent"},
+		{"host-admin", "uninstall-agent"},
+		{"update", "enable-ui-bridge"},
+		{"update", "install-agent"},
+		{"update", "disable-ui-bridge"},
+		{"self-update", "install-agent"},
 		{"sandbox", "start"},
 		{"sandbox", "stop"},
 		{"training-sandbox", "status"},
 		{"academy", "status"},
 		{"rpm-proxy", "status"},
-		{"remote-access", "status"},
 		{"os-patch", "status"},
 		{"identify-nics"},
 		{"macos", "render-lima-config"},
@@ -369,9 +384,6 @@ func TestAllUnportedTier2CommandsFailClosed(t *testing.T) {
 		"oscar-ctl backup",
 		"oscar-ctl archive",
 		"oscar-ctl usb-backup",
-		"oscar-ctl ups",
-		"oscar-ctl host-health",
-		"oscar-ctl update",
 		"shard-legacy-buckets",
 	} {
 		if strings.Contains(helpStr, forbidden) {
@@ -381,6 +393,11 @@ func TestAllUnportedTier2CommandsFailClosed(t *testing.T) {
 	for _, expected := range []string{
 		"oscar-ctl image",
 		"oscar-ctl refresh-tls",
+		"oscar-ctl host-health",
+		"oscar-ctl ups",
+		"oscar-ctl remote-access",
+		"oscar-ctl host-admin",
+		"oscar-ctl update",
 		"oscar-ctl tls-ensure | tls-inspect",
 		"oscar-ctl verify-bundle | verify-signature",
 		"oscar-ctl locales | version | help",
@@ -390,5 +407,144 @@ func TestAllUnportedTier2CommandsFailClosed(t *testing.T) {
 		if !strings.Contains(helpStr, expected) {
 			t.Fatalf("printUsage missing expected certified command/guidance %q:\n%s", expected, helpStr)
 		}
+	}
+}
+
+func TestCLIWave1HostHealthAndUPSShadowCommands(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "ups.env")
+	t.Setenv("OSCAR_UPS_CONFIG_FILE", cfgPath)
+	t.Setenv("OSCAR_HOST_HEALTH_SKIP_SYSTEMD", "1")
+
+	// 1. host-health status before snapshot reports available=false
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"host-health", "status", "-Dir", dir, "-Json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("host-health status failed (%d): %s", code, errBuf.String())
+	}
+	var pre map[string]any
+	if err := json.Unmarshal(out.Bytes(), &pre); err != nil || pre["available"] != false {
+		t.Fatalf("expected available=false before snapshot, got %s", out.String())
+	}
+
+	// 2. host-health snapshot --json publishes status.json
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"host-health", "snapshot", "--dir", dir, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("host-health snapshot failed (%d): %s", code, errBuf.String())
+	}
+	var hhSnap map[string]any
+	if err := json.Unmarshal(out.Bytes(), &hhSnap); err != nil || hhSnap["schemaVersion"] != float64(1) {
+		t.Fatalf("invalid host-health snapshot JSON: %s", out.String())
+	}
+
+	// 3. ups simulate with PowerShell -PascalCase flags + ups status --json + ups shutdown -DryRun -NoHostPowerOff
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"ups", "simulate", "-Dir", dir, "-State", "ON_BATTERY", "-BatteryPct", "55", "-RuntimeSeconds", "600", "-Json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("ups simulate failed (%d): %s", code, errBuf.String())
+	}
+	var simSnap map[string]any
+	if err := json.Unmarshal(out.Bytes(), &simSnap); err != nil || simSnap["status"] != "ON_BATTERY" || simSnap["batteryChargePct"] != float64(55) {
+		t.Fatalf("unexpected ups simulate output: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"ups", "shutdown", "-Dir", dir, "-DryRun", "-NoHostPowerOff", "-Reason", "cli-test"}, &out, &errBuf); code != 0 {
+		t.Fatalf("ups shutdown -DryRun failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "CHECKPOINT;") || !strings.Contains(out.String(), "power-off skipped") {
+		t.Fatalf("unexpected ups shutdown dry-run output:\n%s", out.String())
+	}
+
+	// 4. --help exits 0 with usage on Wave 1 subcommands and verify-bundle
+	for _, helpArgs := range [][]string{
+		{"host-health", "snapshot", "--help"},
+		{"host-health", "status", "--help"},
+		{"ups", "status", "--help"},
+		{"ups", "poll", "--help"},
+		{"ups", "simulate", "--help"},
+		{"ups", "shutdown", "--help"},
+		{"verify-bundle", "--help"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(helpArgs, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "Usage:") {
+			t.Fatalf("expected exit 0 + Usage for %v, got code=%d out=%q err=%q", helpArgs, code, out.String(), errBuf.String())
+		}
+	}
+
+	// 5. verify-bundle honors OSCAR_RELEASE_DIR when --dir is omitted
+	bundleDir := t.TempDir()
+	payload := []byte("hello-oscar\n")
+	sum := sha256.Sum256(payload)
+	_ = os.WriteFile(filepath.Join(bundleDir, "sample.txt"), payload, 0o644)
+	_ = os.WriteFile(filepath.Join(bundleDir, "SHA256SUMS"), []byte(hex.EncodeToString(sum[:])+" *sample.txt\n"), 0o644)
+	t.Setenv("OSCAR_RELEASE_DIR", bundleDir)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"verify-bundle", "--no-receipt", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("verify-bundle via OSCAR_RELEASE_DIR failed (%d): out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"verifiedFiles": 1`) {
+		t.Fatalf("unexpected verify-bundle JSON output: %s", out.String())
+	}
+
+	// 6. ups agent-watch (disabled -> clean exit 0), ups configure explicit out-of-range rejection,
+	//    and update prune-after-upgrade + write-idle-status CLI commands.
+	t.Setenv("OSCAR_UPS_ALLOW_NONROOT", "1")
+	t.Setenv("OSCAR_UPDATE_ALLOW_NONROOT", "1")
+	t.Setenv("OSCAR_UPDATE_SKIP_SYSTEMD", "1")
+	t.Setenv("OSCAR_UPDATE_SKIP_PRUNE", "1")
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"ups", "agent-watch", "--dir", dir, "--interval", "1"}, &out, &errBuf); code != 0 {
+		t.Fatalf("ups agent-watch (disabled config) should exit 0, got %d: %s", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"ups", "configure", "--dir", dir, "--min-battery-pct", "0"}, &out, &errBuf); code == 0 {
+		t.Fatalf("expected ups configure --min-battery-pct 0 to fail closed")
+	}
+
+	updDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(updDir, "host-ipc", "update-control"), 0o755)
+	_ = os.WriteFile(filepath.Join(updDir, ".env"), []byte("OSCAR_VERSION=4.6.0\n"), 0o600)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"update", "prune-after-upgrade", "--dir", updDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("update prune-after-upgrade failed (%d): out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Skipping post-upgrade cleanup") {
+		t.Fatalf("unexpected update prune-after-upgrade output: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"update", "write-idle-status", "--dir", updDir, "--action", "enable-ui-bridge", "--message", "Ready."}, &out, &errBuf); code != 0 {
+		t.Fatalf("update write-idle-status failed (%d): %s", code, errBuf.String())
+	}
+	stBytes, err := os.ReadFile(filepath.Join(updDir, "host-ipc", "update-control", "status.json"))
+	if err != nil || !strings.Contains(string(stBytes), `"state": "IDLE"`) {
+		t.Fatalf("expected IDLE status.json written by write-idle-status, err=%v raw=%q", err, string(stBytes))
+	}
+
+	// Verify cleaned runner.ReleaseDir is passed to update.NewManager even when --dir has a trailing path separator
+	out.Reset()
+	errBuf.Reset()
+	dirWithSlash := updDir + string(os.PathSeparator)
+	if code := run([]string{"update", "status", "--dir", dirWithSlash, "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("update status --dir with trailing slash failed (%d): %s", code, errBuf.String())
+	}
+	var stDoc map[string]any
+	if jerr := json.Unmarshal([]byte(out.String()), &stDoc); jerr != nil {
+		t.Fatalf("invalid update status JSON: %v (%q)", jerr, out.String())
+	}
+	gotRelDir, _ := stDoc["releaseDir"].(string)
+	wantRelDir, _ := filepath.EvalSymlinks(updDir)
+	if gotRelDir != wantRelDir {
+		t.Fatalf("expected cleaned releaseDir %q (no trailing slash), got %q", wantRelDir, gotRelDir)
 	}
 }

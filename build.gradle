@@ -2,7 +2,7 @@ apply from: gradle.oshCoreDir + '/common.gradle'
 description = ''
 
 allprojects {
-    version = "4.5.24"
+    version = "4.6.0"
 }
 
 subprojects {
@@ -332,8 +332,6 @@ distributions{
                 include 'installers/README.md'
                 include 'oscar-academy.sh'
                 include 'oscar-academy-agent.py'
-                include 'oscar-remote-access.ps1'
-                include 'oscar-remote-access.sh'
                 include 'oscar-rpm-proxy.ps1'
                 include 'oscar-rpm-proxy.sh'
                 include 'oscar-sandbox.ps1'

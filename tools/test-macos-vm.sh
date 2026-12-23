@@ -275,6 +275,8 @@ chmod +x \
 export DARWIN_ROUTE_LOG="$scratch/darwin-route.log"
 
 # 8a. CLI: refresh-tls & OSCAR_USE_GO_CTL=1 deployment commands MUST delegate into Lima VM
+# Unset OSCAR_CTL_BIN so CI's GITHUB_ENV binary does not bypass $darwin_stage/bin/oscar-ctl-darwin-arm64.
+unset OSCAR_CTL_BIN || true
 : >"$DARWIN_ROUTE_LOG"
 PATH="$darwin_stage/fakebin:$PATH" bash "$darwin_stage/oscar.sh" refresh-tls --tls-san 10.0.0.5
 assert_file_contains 'LIMA_VM delegate refresh-tls --tls-san 10.0.0.5' "$DARWIN_ROUTE_LOG" 'Darwin CLI refresh-tls delegates to Lima VM'
@@ -288,6 +290,41 @@ assert_file_contains 'LIMA_VM delegate status' "$DARWIN_ROUTE_LOG" 'Darwin CLI O
 if grep -Fq 'HOST_CTL' "$DARWIN_ROUTE_LOG"; then
     fail 'Darwin CLI OSCAR_USE_GO_CTL=1 deployment command must NOT execute host oscar-ctl-darwin-*'
 fi
+
+: >"$DARWIN_ROUTE_LOG"
+PATH="$darwin_stage/fakebin:$PATH" bash "$darwin_stage/oscar.sh" host-health status --json
+assert_file_contains 'LIMA_VM delegate host-health status --json' "$DARWIN_ROUTE_LOG" 'Darwin CLI host-health status delegates to Lima VM'
+if grep -Fq 'HOST_CTL' "$DARWIN_ROUTE_LOG"; then
+    fail 'Darwin CLI host-health status must NOT execute host oscar-ctl-darwin-*'
+fi
+
+: >"$DARWIN_ROUTE_LOG"
+PATH="$darwin_stage/fakebin:$PATH" bash "$darwin_stage/oscar.sh" ups status --json
+assert_file_contains 'LIMA_VM delegate ups status --json' "$DARWIN_ROUTE_LOG" 'Darwin CLI ups status delegates to Lima VM'
+if grep -Fq 'HOST_CTL' "$DARWIN_ROUTE_LOG"; then
+    fail 'Darwin CLI ups status must NOT execute host oscar-ctl-darwin-*'
+fi
+
+for wave2_cmd in \
+    "check" \
+    "status" \
+    "stop" \
+    "support-bundle --tail 10" \
+    "logs --service oscar --tail 5" \
+    "site-reference --format json" \
+    "reset-admin-password --help" \
+    "remote-access status" \
+    "host-admin status --json" \
+    "update status --json" \
+    "update check --json"; do
+    : >"$DARWIN_ROUTE_LOG"
+    # shellcheck disable=SC2086
+    PATH="$darwin_stage/fakebin:$PATH" bash "$darwin_stage/oscar.sh" $wave2_cmd
+    assert_file_contains "LIMA_VM delegate $wave2_cmd" "$DARWIN_ROUTE_LOG" "Darwin CLI $wave2_cmd delegates to Lima VM"
+    if grep -Fq 'HOST_CTL' "$DARWIN_ROUTE_LOG"; then
+        fail "Darwin CLI $wave2_cmd must NOT execute host oscar-ctl-darwin-*"
+    fi
+done
 
 # 8b. CLI: create-autoinstall-usb & version MUST execute on macOS host oscar-ctl-darwin-*
 : >"$DARWIN_ROUTE_LOG"
