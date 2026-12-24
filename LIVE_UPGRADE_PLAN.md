@@ -1966,3 +1966,69 @@ cd /opt/oscar/oscar-4.5.24-mjd948.1 && bash oscar.sh start
 ```
 Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.5.24-mjd948.1 dir
 and run `systemctl daemon-reload`.
+
+## Update to 4.6.1 (ORNL merge, nightly job): live deployment (2026-12-24)
+The live build before this was `/opt/oscar/oscar-4.6.0-mjd948.1` (tag `v4.6.0-mjd948.1`); `main` contains it in every
+repo (it was exactly `main`). ORNL 4.6.1 (Empanada) is a hardening release for the OSCAR Installer & Imager, `oscar-ctl`
+and the bare-metal autoinstall USB: a 2-step Secure Boot "safe default" GRUB menu (an installer USB left plugged in no
+longer wipes the disk; `--unattended` for CI), a protected-drive filter for `OSCAR_*` backup/vault volumes and OSCAR
+mounts, fixed 8/16 GB USB capacity floors, Linux physical-flash SHA-256 read-back with MB/s progress and `--eject`,
+first-boot wizard fixes (standalone `lanes.csv` import crash, zero-touch default GUI password), local-upgrade carry-over
+of `.oscar-init-state` and `host-ipc` update/usb-backup state, `0600`/`0700` elevation job files, Imager GUI layout.
+No database DDL changes; no `.env` keys changed except `OSCAR_VERSION`. Nothing in it touches the server's lanes,
+storage or viewer behaviour (the modules and viewer changes are docs, help text and version strings).
+
+- **Pins:** parent `nightly/v4.6.1` (merge of `v4.6.1`; no file conflicts, only the modules and viewer pointers).
+  `git merge` aborted on the usual "Could not read 83ae5d59… (repository corrupt)"; the merge commit was built with
+  `git merge-tree --write-tree`, the five pointers set with `git update-index --cacheinfo` in a scratch index, and
+  `git commit-tree -p main -p v4.6.1^{commit}`. osh-core `512604d8` unchanged (already contains ORNL's `ca2d8673`),
+  modules `3a0f8463` (merge of ORNL `b5ada914`, clean), viewer `d2a6027c` (merge of ORNL `a6d1fdf5`, clean), osh-addons
+  `de99d353` and video-guides `4db228a0` = ORNL's pins (unchanged). No silent loss: every file whose fork-vs-ORNL diff
+  vanished (89 parent, 14 modules, 16 viewer) is one we never changed since the merge base, i.e. ORNL's 4.6.1 update.
+- **Release:** `oscar-4.6.1-mjd948.1.zip`, SHA-256 `7addaa031e12b504…`. `oscar-ctl/`, `dist/release/` and
+  `build.gradle` are byte-identical to ORNL v4.6.1, so ORNL's `bin/oscar-ctl-*` were staged into `build/oscar-ctl/bin`
+  from ORNL's `oscar-4.6.1.zip` after its Ed25519 signature verified against `dist/release/release-signing-pubkey.pem`
+  (SHA-256 matched). `oscar-ctl-linux-amd64` SHA-256 `3587996c31ab8fec…` (`oscar-ctl 4.6.1 (linux/amd64, go1.26.11)`).
+- **Checks:** viewer lint (= `tsc --noEmit`), 656/656 component tests, build (bundle budget passes); phone contract
+  check OK (7 tests); release metadata + 4 node tests; gradle modules/osh-core/RS-350/phone/PostGIS with the same 10
+  known failures as 4.6.0 (root-only `HostAdminBridgeAndServletTest > rejectsOversizedFilesAndCleansUpSecretsOnWriteFailure`,
+  7 root-only PostGIS, knock-ons `backgroundOperation…` and `readSessionPool…`, which pass alone). PostGIS tiered
+  108/108 (on `oscar-postgis:4.6.0`).
+- **Disk:** viewer `.next`/`node_modules`, Cypress/npm caches and build cache removed before the rehearsal (57.8 %).
+  The rehearsal went **over 65 %: 66.0 % peak, ≥65 % for ~70 s**, because the build cache was pruned after the dind
+  pre-build so `oscar.sh upgrade` rebuilt the images. Keep the dind build cache between pre-build and upgrade next time.
+
+**Rehearsal** (dind, live `config.json`, RPMs on host mocks, `MOBILE=""`):
+
+| step | result | time |
+|---|---|---|
+| baseline 4.6.0-mjd948.1 (live's own zip) | acceptance passes (4 portal lanes with video) | |
+| stop, snapshot, `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` | healthy on 4.6.1; disk peak 66.0 % | 6 s + 0 s (88 MB) + 129 s |
+| acceptance, `check-event-log-paging`, `check-gateway-routes` | all pass (routes 30/30) | |
+| `/admin` (`admin-phone-check.mjs`, `SAVE=1`) | phone lane Edit shows no host/port; save succeeds | |
+| `oscar.sh status` (via `oscar-ctl` 4.6.1) | works | |
+| server log | 0 ERROR, 0 NPE, 0 "mutable and immutable", 0 restarts; occupancies recorded on all 4 portal lanes | |
+| rollback: stop, restore, start 4.6.0-mjd948.1 | healthy, new occupancies, 0 ERROR, 0 "mutable and immutable" | 5 s + 0 s + 59 s |
+
+**Live:** `/opt/oscar/oscar-4.6.1-mjd948.1` from the zip (SHA-256 checked), `.env`/`.oscar-init-state`/`secrets/`/
+`tls/` copied (live has no `host-ipc/update-control/channel.json` or `usb-backup-control/last-verify.json` to carry),
+`merge-env.py` (only `OSCAR_VERSION` changed, no Java flags added, no missing keys; `-Xmx4g`, backups disabled,
+`OSCAR_GUI_UPDATE=disabled`, `OSCAR_KEEP_PRIOR_RELEASES=1` kept). New version, so no re-tagging. Images pre-built beside
+live (disk peak 62.8 %, build cache kept). `config.json` saved to `/opt/oscar/snapshots/config.json.pre-v4.6.1-mjd948.1`.
+Site RS-350/D5 ports (10110/10111) refused beforehand. Outage 08:32:33–08:34:02 UTC (89 s): `oscar.sh stop` 6 s,
+snapshot `/opt/oscar/snapshots/pre-v4.6.1-mjd948.1` 13 s (1.4 GB), `OSCAR_UPDATE_SKIP_PRUNE=1 oscar.sh upgrade` 69 s.
+The upgrade re-pointed all five units itself; disk peak 64.4 %.
+
+Health gate: all three containers healthy, 0 restarts; `/healthz` 200; admin sign-in; acceptance as before (4 portal
+lanes online with video); `check-event-log-paging`, `check-gateway-routes` 30/30 and `archive verify` pass;
+0 ERROR lines, 0 "mutable and immutable"; occupancy-status updates on all 4 portal lanes at 08:33:19 (no vehicle had
+passed by 08:36); `config.json` identical to the pre-upgrade copy.
+
+**Rollback** (only together with the snapshot; anything recorded on 4.6.1 since 08:34 is lost):
+```bash
+cd /opt/oscar/oscar-4.6.1-mjd948.1 && bash oscar.sh stop
+bash /root/oscar-nightly/tools/live-upgrade/state-snapshot.sh restore /opt/oscar/snapshots/pre-v4.6.1-mjd948.1 --archive-dir /opt/oscar/oscar-storage/archive
+cd /opt/oscar/oscar-4.6.0-mjd948.1 && bash oscar.sh start
+```
+Then point the host-admin, host-health, sandbox and usb-backup agent/status units back at the 4.6.0-mjd948.1 dir
+and run `systemctl daemon-reload`.
