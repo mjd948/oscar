@@ -2643,6 +2643,11 @@ public static class MockBatOscarCtl {
         $forbiddenSock = 'docker' + '.sock'
         Assert-True (-not $hhSourceText.Contains($forbiddenSock)) 'oscar-host-health.ps1 must never reference container daemon sockets.'
         Assert-True (-not $hhSourceText.Contains('cmd.exe /c')) 'oscar-host-health.ps1 must never invoke cmd.exe /c.'
+        Assert-True ($hhSourceText.Contains("OSCAR-HostHealth") -and
+            $hhSourceText.Contains("OSCAR-Host-Health-Monitor") -and
+            $hhSourceText.Contains('Remove-LegacyHostHealthTasks') -and
+            ([regex]::Matches($hhSourceText, '\bRemove-LegacyHostHealthTasks\b').Count -ge 3)) `
+            'oscar-host-health.ps1 must register canonical OSCAR-HostHealth and clean up legacy pre-4.6 OSCAR-Host-Health-Monitor in both Invoke-Install and Invoke-Uninstall.'
 
         $hhStage = Join-Path $temporaryRoot 'host-health-stage'
         $hhUsbRoot = Join-Path $temporaryRoot 'host-health-usb'
@@ -4358,6 +4363,26 @@ aAbBcCdDeEfF00112233445566778899aAbBcCdDeEfF00112233445566778899 *ubuntu-noble-w
     Assert-True (-not $upsShimText.Contains('if (-not $Quiet) { Assert-Administrator }')) 'P3 #5: oscar-ups.ps1 Invoke-RemoveAgent must not bypass Assert-Administrator on -Quiet.'
     $hhShimText = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-host-health.ps1'))
     Assert-True (-not $hhShimText.Contains('if (-not $quiet) { Assert-Administrator }')) 'P3 #5: oscar-host-health.ps1 Invoke-Uninstall must not bypass Assert-Administrator on -Quiet.'
+
+    # Regression checks for v4.6.8 WSL 2 vmbus/order:7 compaction, bounded maintenance, & WslService recovery
+    foreach ($wslScriptName in @('configure-windows-host.ps1', 'oscar-migrate-wsl.ps1', 'oscar-setup.ps1')) {
+        $wslSrc = [IO.File]::ReadAllText((Join-Path $repoRoot "dist\release\$wslScriptName"))
+        Assert-True ($wslSrc.Contains('vm.compaction_proactiveness=40')) "v4.6.8: $wslScriptName missing vm.compaction_proactiveness=40."
+        Assert-True ($wslSrc.Contains('echo 1 >/proc/sys/vm/drop_caches')) "v4.6.8: $wslScriptName missing post-slab conditional echo 1 fallback."
+        Assert-True ($wslSrc.Contains('TimeoutStartSec=120')) "v4.6.8: $wslScriptName missing TimeoutStartSec=120 on oscar-wsl-mem-maintenance.service."
+        Assert-True (-not ($wslSrc -match '(?m)^\s*sparseVhd\s*=\s*true\b')) "v4.6.8: $wslScriptName must never write sparseVhd=true."
+    }
+    $cfgHostSrc = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\configure-windows-host.ps1'))
+    Assert-True ($cfgHostSrc.Contains('Invoke-WslBounded') -and $cfgHostSrc.Contains('exit 124') -and $cfgHostSrc.Contains('wsl-guest-memory-timer')) `
+        'v4.6.8: configure-windows-host.ps1 missing bounded wsl-maintenance.ps1 timeout/exit-code or wsl-guest-memory-timer host-check.'
+    $migWslSrc = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-migrate-wsl.ps1'))
+    Assert-True ($migWslSrc.Contains("Restart-Service -Name 'WslService' -Force")) `
+        'v4.6.8: oscar-migrate-wsl.ps1 restart-guest missing WslService recovery fallback.'
+    $setupSrc468 = [IO.File]::ReadAllText((Join-Path $repoRoot 'dist\release\oscar-setup.ps1'))
+    $defragUpgradeIdx = $setupSrc468.IndexOf('Invoke-SetupDefragmentWslKernel -AllowPageCacheFallback $true', $setupSrc468.IndexOf("'upgrade' {"))
+    $syncUpgradeIdx = $setupSrc468.IndexOf('Sync-SetupWslGuestMemoryMaintenance', $defragUpgradeIdx)
+    Assert-True ($defragUpgradeIdx -gt 0 -and $syncUpgradeIdx -gt $defragUpgradeIdx) `
+        'v4.6.8: oscar-setup.ps1 upgrade must run Sync-SetupWslGuestMemoryMaintenance AFTER post-build Invoke-SetupDefragmentWslKernel.'
 
     Write-Host 'OSCAR Windows PowerShell 5.1 storage safety tests passed.' -ForegroundColor Green
 } finally {
